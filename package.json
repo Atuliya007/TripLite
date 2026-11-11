@@ -5,7 +5,7 @@
   "main": "server/server.js",
   "scripts": {
     "start": "node server/server.js",
-    "dev": "nodemon server/server.js",
+   "dev": "nodemon --watch server --ext js,json server/server.js",
     "test": "node --test server/tests/auth.test.js"
   },
   "dependencies": {
@@ -15,7 +15,8 @@
     "express": "^4.21.2",
     "express-rate-limit": "^8.7.1",
     "express-session": "^1.19.0",
-    "mongoose": "^8.9.5"
+    "mongoose": "^8.9.5",
+    "multer": "^2.5.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.9"

@@ -77,8 +77,26 @@ if (!configuredTestUri) {
       return result.csrfToken;
     }
 
-    async register(name, email, password = "TripLite test password 2026") {
+    async register(name, email, password = "TripLite test password 2026", image = null) {
       await this.getCsrf();
+      if (image) {
+        const form = new FormData();
+        form.set("name", name);
+        form.set("email", email);
+        form.set("password", password);
+        form.set("passwordConfirmation", password);
+        form.set("profileImage", new Blob([image.bytes], { type: image.type }), image.name);
+        const response = await fetch(`${baseUrl}/api/auth/register`, {
+          method: "POST",
+          headers: { Origin: baseUrl, Cookie: this.cookie, "X-CSRF-Token": this.csrfToken },
+          body: form,
+        });
+        const result = await response.json();
+        const setCookie = response.headers.get("set-cookie");
+        if (setCookie) this.cookie = setCookie.split(";")[0];
+        if (result.csrfToken) this.csrfToken = result.csrfToken;
+        return { response, result };
+      }
       const result = await this.request("/api/auth/register", {
         method: "POST",
         body: { name, email, password, passwordConfirmation: password },
@@ -128,6 +146,40 @@ if (!configuredTestUri) {
     const cookieAttributes = response.headers.get("set-cookie");
     assert.match(cookieAttributes, /HttpOnly/i);
     assert.match(cookieAttributes, /SameSite=Lax/i);
+  });
+
+  test("signup stores a validated profile image outside public static files", async () => {
+    const client = new TestClient();
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const { response, result } = await client.register("Image User", "image@example.test", password, {
+      bytes: png, type: "image/png", name: "../../portrait.png",
+    });
+    assert.equal(response.status, 201);
+    assert.match(result.user.profileImage, /^\/api\/profile-image\/[a-f0-9-]+\.png$/);
+    const savedUser = await User.findById(result.user.id);
+    assert.equal(savedUser.profileImage, result.user.profileImage);
+    const ownImage = await fetch(`${baseUrl}${result.user.profileImage}`, { headers: { Cookie: client.cookie } });
+    assert.equal(ownImage.status, 200);
+    assert.equal(ownImage.headers.get("content-type"), "image/png");
+    const dashboardProfile = await client.request("/api/auth/me");
+    assert.equal(dashboardProfile.result.user.profileImage, result.user.profileImage);
+    const stranger = new TestClient();
+    await stranger.register("Image Stranger", "image-stranger@example.test");
+    const denied = await fetch(`${baseUrl}${result.user.profileImage}`, { headers: { Cookie: stranger.cookie } });
+    assert.equal(denied.status, 404);
+  });
+
+  test("profile upload rejects unsupported contents and oversized files", async () => {
+    const invalid = new TestClient();
+    const invalidResult = await invalid.register("Bad Image", "bad-image@example.test", password, {
+      bytes: Buffer.from("not an image"), type: "image/png", name: "fake.png",
+    });
+    assert.equal(invalidResult.response.status, 400);
+    const oversized = new TestClient();
+    const tooLarge = await oversized.register("Large Image", "large-image@example.test", password, {
+      bytes: Buffer.alloc(2 * 1024 * 1024 + 1, 0), type: "image/jpeg", name: "large.jpg",
+    });
+    assert.equal(tooLarge.response.status, 413);
   });
 
   test("duplicate normalized email is rejected", async () => {

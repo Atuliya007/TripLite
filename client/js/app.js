@@ -1,11 +1,4 @@
 
-"use strict";
-
-/* ==========================================
-   TRIPLITE — COMPLETE APP.JS
-   Trips: MongoDB
-   Packing + Expenses: LocalStorage
-========================================== */
 
 const $ = (selector, parent = document) =>
   parent.querySelector(selector);
@@ -31,6 +24,7 @@ try {
 let activeUser = null;
 let csrfToken = "";
 let selectedPackingTripId = "";
+let profileViewerTrigger = null;
 
 function userStorageKey(kind, userId, tripId = "") {
   const account = encodeURIComponent(userId);
@@ -145,10 +139,8 @@ function showToast(message) {
 
 async function apiRequest(url, options = {}) {
   const method = String(options.method || "GET").toUpperCase();
-  const headers = {
-    "Content-Type": "application/json",
-    ...options.headers
-  };
+  const headers = { ...options.headers };
+  if (!(options.body instanceof FormData)) headers["Content-Type"] = "application/json";
   if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
   const response = await fetch(url, {
@@ -184,6 +176,7 @@ const appShell = $("#app-shell");
 
 function setAuthMode(mode) {
   const registering = mode === "register";
+  authScreen.classList.toggle("is-registering", registering);
   $("#login-form").hidden = registering;
   $("#register-form").hidden = !registering;
   $("#show-login").classList.toggle("active", !registering);
@@ -202,9 +195,13 @@ function clearPrivateState({ broadcast = true } = {}) {
   expenseFilter = "all";
   activeUser = null;
   csrfToken = "";
+  closeProfileViewer(false);
   $("#current-user-name").textContent = "Traveller";
   $("#current-user-email").textContent = "Your travel space";
-  $("#user-avatar").textContent = "T";
+  const avatar = $("#user-avatar");
+  avatar.replaceChildren(document.createTextNode("T"));
+  avatar.disabled = true;
+  avatar.setAttribute("aria-label", "Profile picture unavailable");
   $("#login-form")?.reset();
   $("#register-form")?.reset();
   $("#expense-form")?.reset();
@@ -269,7 +266,22 @@ async function enterAuthenticatedApp(user) {
   activeUser = user;
   $("#current-user-name").textContent = user.name;
   $("#current-user-email").textContent = user.email;
-  $("#user-avatar").textContent = user.name.trim().charAt(0).toUpperCase() || "T";
+  const avatar = $("#user-avatar");
+  const fallback = user.name.trim().charAt(0).toUpperCase() || "T";
+  avatar.replaceChildren(document.createTextNode(fallback));
+  avatar.disabled = !user.profileImage;
+  avatar.setAttribute("aria-label", user.profileImage ? `View ${user.name}'s profile picture` : "Profile picture unavailable");
+  if (user.profileImage) {
+    const image = document.createElement("img");
+    image.src = user.profileImage;
+    image.alt = "";
+    image.addEventListener("error", () => {
+      avatar.replaceChildren(document.createTextNode(fallback));
+      avatar.disabled = true;
+      avatar.setAttribute("aria-label", "Profile picture unavailable");
+    }, { once: true });
+    avatar.replaceChildren(image);
+  }
 
   let tripResult;
   try {
@@ -304,6 +316,53 @@ async function enterAuthenticatedApp(user) {
   showView("dashboard");
 }
 
+const profileImageDialog = $("#profile-image-dialog");
+const profileImageFull = $("#profile-image-full");
+const profileImageClose = $("#profile-image-close");
+
+function closeProfileViewer(restoreFocus = true) {
+  if (profileImageDialog?.open) profileImageDialog.close();
+  document.body.classList.remove("profile-viewer-open");
+  if (restoreFocus && profileViewerTrigger?.isConnected && !profileViewerTrigger.disabled) {
+    profileViewerTrigger.focus();
+  }
+  profileViewerTrigger = null;
+}
+
+$("#user-avatar")?.addEventListener("click", event => {
+  const image = event.currentTarget.querySelector("img");
+  if (!image?.src || !profileImageDialog || profileImageDialog.open) return;
+  profileViewerTrigger = event.currentTarget;
+  profileImageFull.src = image.src;
+  profileImageFull.alt = `Full-size profile picture for ${activeUser?.name || "user"}`;
+  profileImageDialog.showModal();
+  document.body.classList.add("profile-viewer-open");
+  profileImageClose.focus();
+});
+
+profileImageClose?.addEventListener("click", () => closeProfileViewer());
+profileImageDialog?.addEventListener("click", event => {
+  if (event.target === profileImageDialog || event.target.classList.contains("profile-image-viewer")) {
+    closeProfileViewer();
+  }
+});
+profileImageFull?.addEventListener("click", event => event.stopPropagation());
+profileImageFull?.addEventListener("error", () => {
+  const avatar = $("#user-avatar");
+  const fallback = activeUser?.name?.trim().charAt(0).toUpperCase() || "T";
+  avatar.replaceChildren(document.createTextNode(fallback));
+  avatar.disabled = true;
+  avatar.setAttribute("aria-label", "Profile picture unavailable");
+  closeProfileViewer(false);
+});
+profileImageDialog?.addEventListener("close", () => {
+  document.body.classList.remove("profile-viewer-open");
+  if (profileViewerTrigger?.isConnected && !profileViewerTrigger.disabled) profileViewerTrigger.focus();
+  profileViewerTrigger = null;
+  profileImageFull.removeAttribute("src");
+  profileImageFull.alt = "";
+});
+
 $("#show-login")?.addEventListener("click", () => setAuthMode("login"));
 $("#show-register")?.addEventListener("click", () => setAuthMode("register"));
 
@@ -315,6 +374,9 @@ async function submitAuthForm(form, endpoint) {
   $("#auth-error").textContent = "";
   const formData = new FormData(form);
   const payload = Object.fromEntries(formData.entries());
+  if (endpoint.endsWith("/register") && !form.querySelector('input[type="file"]')?.files?.length) {
+    formData.delete("profileImage");
+  }
 
   try {
     if (endpoint.endsWith("/register")) {
@@ -327,7 +389,7 @@ async function submitAuthForm(form, endpoint) {
     }
     const result = await apiRequest(endpoint, {
       method: "POST",
-      body: JSON.stringify(payload)
+      body: endpoint.endsWith("/register") ? formData : JSON.stringify(payload)
     });
     csrfToken = result.csrfToken;
     form.reset();
@@ -340,6 +402,21 @@ async function submitAuthForm(form, endpoint) {
     submitButton.disabled = false;
   }
 }
+
+$("#profile-image-input")?.addEventListener("change", event => {
+  const preview = $("#profile-image-preview");
+  if (preview.dataset.objectUrl) URL.revokeObjectURL(preview.dataset.objectUrl);
+  const file = event.currentTarget.files?.[0];
+  if (!file) {
+    preview.hidden = true;
+    preview.removeAttribute("src");
+    delete preview.dataset.objectUrl;
+    return;
+  }
+  preview.dataset.objectUrl = URL.createObjectURL(file);
+  preview.src = preview.dataset.objectUrl;
+  preview.hidden = false;
+});
 
 $("#login-form")?.addEventListener("submit", event => {
   event.preventDefault();

@@ -14,30 +14,42 @@
 
 <body>
   <section id="auth-screen" class="auth-screen" aria-labelledby="auth-title" hidden>
-    <div class="auth-card">
-      <p class="eyebrow">YOUR TRAVEL SPACE</p>
-      <h1 id="auth-title">Welcome to TripLite</h1>
-      <p class="muted">Sign in to access your trips and planning data.</p>
-      <div class="auth-switch" aria-label="Account access">
-        <button type="button" class="text-btn active" id="show-login">Sign in</button>
-        <button type="button" class="text-btn" id="show-register">Create account</button>
+    <div class="auth-layout">
+      <div class="auth-story">
+        <p class="auth-brand-mark"><span aria-hidden="true">✦</span> TripLite</p>
+        <p class="auth-story-kicker">A LITTLE CLOSER TO EVERYWHERE</p>
+        <p class="auth-story-title">Your next adventure starts here.</p>
+        <p class="auth-story-copy">Bring your trips, budgets, and travel essentials together in one calm space.</p>
       </div>
 
-      <form id="login-form" class="auth-form">
-        <label>Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
-        <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-        <button type="submit" class="primary-btn full-width">Sign in</button>
-      </form>
+      <div class="auth-card">
+        <p class="eyebrow">YOUR TRAVEL SPACE</p>
+        <h1 id="auth-title">Welcome to TripLite</h1>
+        <p class="muted">Sign in or create an account to bring your travel plans together.</p>
+        <div class="auth-switch" aria-label="Account access">
+          <button type="button" class="text-btn active" id="show-login">Sign in</button>
+          <button type="button" class="text-btn" id="show-register">Create account</button>
+        </div>
 
-      <form id="register-form" class="auth-form" hidden>
-        <label>Name<input name="name" type="text" autocomplete="name" maxlength="80" required></label>
-        <label>Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
-        <label>Password<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" aria-describedby="password-help" required></label>
-        <small id="password-help" class="muted">Use at least 12 characters (maximum 72 UTF-8 bytes).</small>
-        <label>Confirm password<input name="passwordConfirmation" type="password" autocomplete="new-password" minlength="12" maxlength="72" required></label>
-        <button type="submit" class="primary-btn full-width">Create account</button>
-      </form>
-      <p id="auth-error" class="form-error" role="alert"></p>
+        <form id="login-form" class="auth-form">
+          <label>Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+          <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+          <button type="submit" class="primary-btn full-width">Sign in</button>
+        </form>
+
+        <form id="register-form" class="auth-form" hidden>
+          <label>Name<input name="name" type="text" autocomplete="name" maxlength="80" required></label>
+          <label>Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+          <label>Password<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" aria-describedby="password-help" required></label>
+          <small id="password-help" class="muted">Use at least 12 characters (maximum 72 UTF-8 bytes).</small>
+          <label>Confirm password<input name="passwordConfirmation" type="password" autocomplete="new-password" minlength="12" maxlength="72" required></label>
+          <label>Profile picture (optional)<input id="profile-image-input" name="profileImage" type="file" accept="image/jpeg,image/png,image/webp,image/gif"></label>
+          <small class="muted">JPEG, PNG, WebP or GIF. Maximum 2 MB.</small>
+          <img id="profile-image-preview" class="profile-image-preview" alt="Profile picture preview" hidden>
+          <button type="submit" class="primary-btn full-width">Create account</button>
+        </form>
+        <p id="auth-error" class="form-error" role="alert"></p>
+      </div>
     </div>
   </section>
 
@@ -68,7 +80,7 @@
       </nav>
 
       <div class="sidebar-bottom">
-        <div class="avatar" id="user-avatar">T</div>
+        <button class="avatar" id="user-avatar" type="button" aria-label="Profile picture unavailable" disabled>T</button>
         <div>
           <strong id="current-user-name">Traveller</strong>
           <small id="current-user-email">Your travel space</small>
@@ -507,6 +519,13 @@
 
   <!-- NOTIFICATIONS -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <dialog id="profile-image-dialog" class="profile-image-dialog" aria-label="Profile picture viewer">
+    <div class="profile-image-viewer">
+      <button type="button" class="profile-image-close" id="profile-image-close" aria-label="Close profile picture viewer">&times;</button>
+      <img id="profile-image-full" alt="">
+    </div>
+  </dialog>
 
 </body>
 </html>

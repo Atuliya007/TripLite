@@ -22,6 +22,11 @@ const userSchema = new mongoose.Schema(
       required: true,
       select: false,
     },
+    profileImage: {
+      type: String,
+      default: null,
+      match: /^\/api\/profile-image\/[a-f0-9-]+\.(?:jpg|png|webp|gif)$/,
+    },
   },
   { timestamps: true }
 );

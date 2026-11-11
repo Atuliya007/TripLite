@@ -4,13 +4,28 @@ require("dotenv").config();
 const express = require("express");
 const mongoose = require("mongoose");
 const path = require("path");
+const fs = require("fs/promises");
 const crypto = require("crypto");
+const multer = require("multer");
 const session = require("express-session");
 const { MongoStore } = require("connect-mongo");
 const bcrypt = require("bcryptjs");
 const { rateLimit } = require("express-rate-limit");
 const Trip = require("./models/trip");
 const User = require("./models/user");
+const uploadDirectory = path.join(__dirname, "..", "uploads");
+const profileUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 4, parts: 5 },
+});
+
+function detectImage(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { extension: "jpg", contentType: "image/jpeg" };
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { extension: "png", contentType: "image/png" };
+  if (buffer.length >= 12 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") return { extension: "webp", contentType: "image/webp" };
+  if (buffer.length >= 6 && ["GIF87a", "GIF89a"].includes(buffer.toString("ascii", 0, 6))) return { extension: "gif", contentType: "image/gif" };
+  return null;
+}
 
 const app = express();
 app.disable("x-powered-by");
@@ -111,7 +126,7 @@ app.use((req, res, next) => {
 });
 
 function safeUser(user) {
-  return { id: String(user._id), name: user.name, email: user.email };
+  return { id: String(user._id), name: user.name, email: user.email, profileImage: user.profileImage || null };
 }
 
 function safeTrip(trip) {
@@ -197,8 +212,22 @@ app.get("/api/auth/csrf", (req, res) => {
   res.json({ success: true, csrfToken: csrfTokenFor(req) });
 });
 
-app.post("/api/auth/register", authRateLimit, csrfRequired, async (req, res) => {
+app.post("/api/auth/register", authRateLimit, csrfRequired, profileUpload.single("profileImage"), async (req, res) => {
+  let savedImagePath;
+  let createdUserId;
   try {
+    let profileImage = null;
+    if (req.file) {
+      const imageType = detectImage(req.file.buffer);
+      if (!imageType) {
+        return res.status(400).json({ success: false, message: "Choose a valid JPEG, PNG, WebP or GIF image." });
+      }
+      await fs.mkdir(uploadDirectory, { recursive: true });
+      const filename = `${crypto.randomUUID()}.${imageType.extension}`;
+      savedImagePath = path.join(uploadDirectory, filename);
+      await fs.writeFile(savedImagePath, req.file.buffer, { flag: "wx", mode: 0o644 });
+      profileImage = `/api/profile-image/${filename}`;
+    }
     const { name, email, password, passwordConfirmation } = req.body || {};
     const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
     if (
@@ -208,19 +237,47 @@ app.post("/api/auth/register", authRateLimit, csrfRequired, async (req, res) => 
       Buffer.byteLength(password, "utf8") > 72 ||
       password !== passwordConfirmation
     ) {
+      if (savedImagePath) await fs.unlink(savedImagePath).catch(() => {});
       return res.status(400).json({ success: false, message: "Unable to create an account. Check the details and password requirements." });
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
-    const user = await User.create({ name: name.trim(), email: normalizedEmail, passwordHash });
+    const user = await User.create({ name: name.trim(), email: normalizedEmail, passwordHash, profileImage });
+    createdUserId = user._id;
     const csrfToken = await regenerateSession(req, user);
     res.status(201).json({ success: true, user: safeUser(user), csrfToken });
   } catch (error) {
+    if (createdUserId) await User.deleteOne({ _id: createdUserId }).catch(() => {});
+    if (savedImagePath) await fs.unlink(savedImagePath).catch(() => {});
     if (error?.code === 11000 || error?.name === "ValidationError") {
       return res.status(400).json({ success: false, message: "Unable to create an account. Check the details and password requirements." });
     }
     console.error("Account registration failed:", error.message);
     res.status(500).json({ success: false, message: "Could not create the account. Please try again." });
+  }
+});
+
+app.get("/api/profile-image/:filename", authRequired, async (req, res) => {
+  try {
+    const filename = req.params.filename;
+    if (!/^[a-f0-9-]+\.(?:jpg|png|webp|gif)$/.test(filename)) return res.sendStatus(404);
+    const user = await User.findById(req.authUserId).select("profileImage");
+    if (!user || user.profileImage !== `/api/profile-image/${filename}`) return res.sendStatus(404);
+    const imagePath = path.join(uploadDirectory, filename);
+    const imageType = detectImage(await fs.readFile(imagePath));
+    if (!imageType) return res.sendStatus(404);
+    res.set({
+      "Content-Type": imageType.contentType,
+      "Content-Disposition": `inline; filename="profile-image.${imageType.extension}"`,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cache-Control": "private, no-store",
+    });
+    return res.sendFile(imagePath, error => { if (error && !res.headersSent) res.sendStatus(404); });
+  } catch (error) {
+    if (error.code === "ENOENT") return res.sendStatus(404);
+    console.error("Profile image lookup failed:", error.message);
+    return res.sendStatus(500);
   }
 });
 
@@ -589,6 +646,10 @@ app.delete("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   console.error("Unhandled request error:", error.message);
+  if (error instanceof multer.MulterError) {
+    const status = error.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+    return res.status(status).json({ success: false, message: status === 413 ? "Profile picture must be 2 MB or smaller." : "Invalid profile picture upload." });
+  }
   const status = error.status >= 400 && error.status < 500 ? error.status : 500;
   res.status(status).json({
     success: false,

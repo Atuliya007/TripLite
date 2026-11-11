@@ -76,6 +76,8 @@ The screenshots below show the current TripLite interface.
 ### Accounts
 
 - Register and sign in with an email address and password.
+- Use the shared login/signup screen with a locally served mountain landscape background and a responsive, high-contrast TripLite authentication card.
+- Optionally upload a profile picture during signup (JPEG, PNG, WebP or GIF; maximum 2 MB). The dashboard shows the saved image or the account initial when no image is available.
 - View and modify only trips owned by the signed-in account.
 - Keep browser-local expenses separated by account and packing items by account and trip.
 
@@ -84,7 +86,7 @@ The screenshots below show the current TripLite interface.
 | Area | Technology | Use |
 | --- | --- | --- |
 | Frontend | HTML, CSS, vanilla JavaScript | Single-page interface served as static files by Express |
-| Backend | Node.js, Express | Static hosting and JSON API |
+| Backend | Node.js, Express, Multer | Static hosting, JSON API, and bounded multipart signup uploads |
 | Database | MongoDB | User accounts, trips, and server sessions |
 | ODM | Mongoose | MongoDB schemas, validation, and queries |
 | Authentication | bcryptjs, express-session, connect-mongo | Password hashing and MongoDB-backed sessions |
@@ -103,7 +105,9 @@ flowchart LR
     Browser -->|Expenses and packing lists| LocalStorage[(Browser localStorage)]
 ~~~
 
-The browser calls the same-origin API using fetch and sends the session cookie automatically. Express serves client/, parses JSON requests, applies session and route middleware, and uses Mongoose to read or write user and trip documents. The session store uses the same MongoDB connection. Expenses and packing lists are read and written in the browser and are not sent to the API.
+The browser calls the same-origin API using fetch and sends the session cookie automatically. Express serves client/, parses JSON requests, applies session and route middleware, and uses Mongoose to read or write user and trip documents. The session store uses the same MongoDB connection. Signup profile pictures are parsed with Multer, validated from their file signatures, and stored under generated UUID filenames in the ignored `uploads/` directory outside Express's `client/` static root. The authenticated image route serves only the current user's saved image. Expenses and packing lists are read and written in the browser and are not sent to the API.
+
+The login and signup screen uses a resized local background at `client/assets/auth-mountain-bg.jpg`; CSS gradients keep the forest-green fallback and contrast if the image cannot load. The photo is by [Kalen Emsley](https://unsplash.com/@kalenemsley), sourced from [Unsplash image 1464822759023-fed622ff2c3b](https://images.unsplash.com/photo-1464822759023-fed622ff2c3b), and used under the [Unsplash License](https://unsplash.com/license). The image is served locally, so the page does not request the photo from a third-party host at runtime.
 
 ## Application and authentication flow
 
@@ -125,6 +129,7 @@ The following protections are implemented in the current server and browser code
 - Authentication routes are rate limited to 10 requests per 15-minute window per limiter key using the default in-memory store.
 - Trip routes require authentication and scope database queries to the session owner. An owner supplied in a create request is ignored; the owner is taken from the session.
 - JSON request bodies are limited to 20 KB, API responses use Cache-Control: no-store, and Express's X-Powered-By header is disabled.
+- Profile image uploads are limited to one file and 2 MB. Only JPEG, PNG, WebP and GIF signatures are accepted; SVG and browser-supplied MIME types are not trusted. Generated filenames are used, and uploads are not served from the public static directory.
 
 TRUST_PROXY_HOPS allows configuring Express proxy trust for a known reverse-proxy topology. Set it only to match trusted infrastructure. Production cookie security requires HTTPS; this repository does not include deployment or proxy configuration. Browser localStorage is not encrypted and is not a server-enforced security boundary.
 
@@ -134,6 +139,7 @@ TRUST_PROXY_HOPS allows configuring Express proxy trust for a known reverse-prox
 TripLite/
 +-- client/
 |   +-- css/style.css
+|   +-- assets/auth-mountain-bg.jpg
 |   +-- index.html
 |   \-- js/app.js
 +-- scripts/
@@ -152,6 +158,8 @@ TripLite/
 +-- README.md
 \-- requirements.txt
 ~~~
+
+The `uploads/` directory is created on the first successful image signup and is excluded by `.gitignore`. Keep it on persistent storage and include it in operational backups if profile pictures must survive host replacement. Existing image files are never overwritten.
 
 ## Getting started
 
@@ -242,7 +250,8 @@ After starting MongoDB and the server, these browser workflows exercise the main
 
 | Data | Storage | Notes |
 | --- | --- | --- |
-| User accounts | MongoDB | Includes bcrypt password hashes; responses expose only a safe profile. |
+| User accounts | MongoDB | Includes bcrypt password hashes and an optional relative profile-image URL; responses expose only a safe profile. |
+| Profile images | Local `uploads/` directory | JPEG, PNG, WebP or GIF, at most 2 MB; generated UUID filename, outside static hosting, served by an authenticated owner-checked route. |
 | Trips | MongoDB | Each new trip has an owner from the authenticated session. |
 | Sessions | MongoDB triplite_sessions collection | Session records are server-side; browsers receive a signed session identifier cookie. |
 | Expenses | Browser localStorage | Namespaced by account in the browser; not synchronized or backed up by the server. |
@@ -259,9 +268,10 @@ All API responses are JSON. Trip IDs are MongoDB document IDs. A valid session c
 | --- | --- | --- |
 | GET /api/health | None | Reports whether the MongoDB connection is connected. |
 | GET /api/auth/csrf | None | Creates or returns a CSRF token in the current session. |
-| POST /api/auth/register | CSRF token | JSON body: name, email, password, passwordConfirmation. Registers and signs in the user. Passwords need at least 12 characters and no more than 72 UTF-8 bytes. |
+| POST /api/auth/register | CSRF token | JSON body: name, email, password, passwordConfirmation, or multipart/form-data with those fields and optional `profileImage`. Registers and signs in the user. Passwords need at least 12 characters and no more than 72 UTF-8 bytes. Upload limit: one image, 2 MB. |
 | POST /api/auth/login | CSRF token | JSON body: email, password. Signs in and rotates the session ID. |
 | GET /api/auth/me | Session | Returns the current safe user profile. |
+| GET /api/profile-image/:filename | Session | Serves the current user's saved profile image only; other users receive 404. |
 | POST /api/auth/logout | Session and CSRF token | Destroys the session and clears the cookie. |
 
 Example registration request (use your own local test values):
