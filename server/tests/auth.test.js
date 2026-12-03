@@ -71,7 +71,7 @@ if (!configuredTestUri) {
     }
 
     async getCsrf() {
-      const { response, result } = await this.request("/api/auth/csrf");
+      const { response, result } = await this.request("/api/v1/auth/csrf");
       assert.equal(response.status, 200);
       this.csrfToken = result.csrfToken;
       return result.csrfToken;
@@ -79,35 +79,28 @@ if (!configuredTestUri) {
 
     async register(name, email, password = "TripLite test password 2026", image = null) {
       await this.getCsrf();
-      if (image) {
-        const form = new FormData();
-        form.set("name", name);
-        form.set("email", email);
-        form.set("password", password);
-        form.set("passwordConfirmation", password);
-        form.set("profileImage", new Blob([image.bytes], { type: image.type }), image.name);
-        const response = await fetch(`${baseUrl}/api/auth/register`, {
-          method: "POST",
-          headers: { Origin: baseUrl, Cookie: this.cookie, "X-CSRF-Token": this.csrfToken },
-          body: form,
-        });
-        const result = await response.json();
-        const setCookie = response.headers.get("set-cookie");
-        if (setCookie) this.cookie = setCookie.split(";")[0];
-        if (result.csrfToken) this.csrfToken = result.csrfToken;
-        return { response, result };
-      }
-      const result = await this.request("/api/auth/register", {
+      const form = new FormData();
+      form.set("name", name);
+      form.set("email", email);
+      form.set("password", password);
+      form.set("passwordConfirmation", password);
+      if (image) form.set("profileImage", new Blob([image.bytes], { type: image.type }), image.name);
+      else form.set("profileImage", new Blob([]), "");
+      const response = await fetch(`${baseUrl}/api/v1/auth/register`, {
         method: "POST",
-        body: { name, email, password, passwordConfirmation: password },
+        headers: { Origin: baseUrl, Cookie: this.cookie, "X-CSRF-Token": this.csrfToken },
+        body: form,
       });
-      if (result.result.csrfToken) this.csrfToken = result.result.csrfToken;
-      return result;
+      const result = await response.json();
+      const setCookie = response.headers.get("set-cookie");
+      if (setCookie) this.cookie = setCookie.split(";")[0];
+      if (result.csrfToken) this.csrfToken = result.csrfToken;
+      return { response, result };
     }
 
     async login(email, password) {
       await this.getCsrf();
-      const result = await this.request("/api/auth/login", {
+      const result = await this.request("/api/v1/auth/login", {
         method: "POST",
         body: { email, password },
       });
@@ -122,6 +115,8 @@ if (!configuredTestUri) {
   let clientA;
   let clientB;
   let tripAId;
+  let packingItemAId;
+  let expenseAId;
 
   test("private trips return 401 before login", async () => {
     const client = new TestClient();
@@ -281,6 +276,50 @@ if (!configuredTestUri) {
     const { response } = await clientB.request(`/api/trips/${tripAId}`, { method: "DELETE", body: {} });
     assert.equal(response.status, 404);
     assert.ok(await Trip.findById(tripAId));
+  });
+
+  test("versioned checklist API creates, updates, lists, and deletes owner-scoped items", async () => {
+    const created = await clientA.request("/api/v1/checklist", {
+      method: "POST", body: { name: "Passport", tripId: tripAId, packed: false, category: "Documents" },
+    });
+    assert.equal(created.response.status, 201);
+    packingItemAId = created.result.data._id;
+    const listed = await clientA.request(`/api/v1/checklist?tripId=${tripAId}`);
+    assert.equal(listed.result.count, 1);
+    assert.equal(listed.result.data[0].name, "Passport");
+    assert.equal(listed.result.data[0].tripId, tripAId);
+    const updated = await clientA.request(`/api/v1/checklist/${packingItemAId}`, {
+      method: "PUT", body: { name: "Passport and visa", packed: true },
+    });
+    assert.equal(updated.response.status, 200);
+    assert.equal(updated.result.data.packed, true);
+    const denied = await clientB.request(`/api/v1/checklist/${packingItemAId}`, { method: "DELETE", body: {} });
+    assert.equal(denied.response.status, 404);
+    const removed = await clientA.request(`/api/v1/checklist/${packingItemAId}`, { method: "DELETE", body: {} });
+    assert.equal(removed.response.status, 200);
+    assert.equal((await clientA.request("/api/v1/checklist")).result.count, 0);
+  });
+
+  test("versioned expense API creates, updates, lists, and deletes owner-scoped expenses", async () => {
+    const created = await clientA.request("/api/v1/expenses", {
+      method: "POST", body: { description: "Train ticket", amount: 1200, category: "Transport", tripId: tripAId },
+    });
+    assert.equal(created.response.status, 201);
+    expenseAId = created.result.data._id;
+    const listed = await clientA.request("/api/v1/expenses");
+    assert.equal(listed.result.count, 1);
+    assert.equal(listed.result.data[0].tripId, tripAId);
+    const updated = await clientA.request(`/api/v1/expenses/${expenseAId}`, {
+      method: "PUT", body: { description: "Return train ticket", amount: 1400, category: "Transport", tripId: "" },
+    });
+    assert.equal(updated.response.status, 200);
+    assert.equal(updated.result.data.amount, 1400);
+    assert.equal(updated.result.data.tripId, "");
+    const denied = await clientB.request(`/api/v1/expenses/${expenseAId}`, { method: "DELETE", body: {} });
+    assert.equal(denied.response.status, 404);
+    const removed = await clientA.request(`/api/v1/expenses/${expenseAId}`, { method: "DELETE", body: {} });
+    assert.equal(removed.response.status, 200);
+    assert.equal((await clientA.request("/api/v1/expenses")).result.count, 0);
   });
 
   test("ownerless legacy trips remain intact and hidden", async () => {

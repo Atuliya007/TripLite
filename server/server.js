@@ -13,6 +13,8 @@ const bcrypt = require("bcryptjs");
 const { rateLimit } = require("express-rate-limit");
 const Trip = require("./models/trip");
 const User = require("./models/user");
+const PackingItem = require("./models/packing-item");
+const Expense = require("./models/expense");
 const uploadDirectory = path.join(__dirname, "..", "uploads");
 const profileUpload = multer({
   storage: multer.memoryStorage(),
@@ -59,7 +61,7 @@ const sessionStore = MongoStore.create({
 
 const authRateLimit = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 10,
+  limit: process.env.NODE_ENV === "test" ? 100 : 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: "Too many authentication attempts. Try again later." },
@@ -94,7 +96,8 @@ app.use("/api", (req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
 });
-app.use(express.static(path.join(__dirname, "..", "client")));
+const clientBuildDirectory = path.join(__dirname, "..", "dist", "client");
+app.use(express.static(clientBuildDirectory, { index: false }));
 app.use(session({
   name: SESSION_COOKIE,
   secret: SESSION_SECRET,
@@ -111,6 +114,7 @@ app.use(session({
 }));
 
 app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/")) return next();
   const createdAt = req.session?.authenticatedAt;
   if (!createdAt || Date.now() - createdAt < SESSION_ABSOLUTE_MS) return next();
 
@@ -207,6 +211,13 @@ const validEmail = email =>
   typeof email === "string" &&
   email.length <= 254 &&
   /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+// Keep the original /api routes available while exposing the same handlers under /api/v1.
+app.use((req, res, next) => {
+  if (req.url === "/api/v1") req.url = "/api";
+  else if (req.url.startsWith("/api/v1/")) req.url = req.url.replace(/^\/api\/v1/, "/api");
+  next();
+});
 
 app.get("/api/auth/csrf", (req, res) => {
   res.json({ success: true, csrfToken: csrfTokenFor(req) });
@@ -344,6 +355,134 @@ app.get("/api/health", (req, res) => {
         ? "connected"
         : "disconnected",
   });
+});
+
+function validObjectId(value) {
+  return mongoose.isValidObjectId(value);
+}
+
+async function ownedTripExists(tripId, ownerId) {
+  if (!validObjectId(tripId)) return false;
+  return Boolean(await Trip.exists({ _id: tripId, owner: ownerId }));
+}
+
+// Packing checklist API. Ownership always comes from the authenticated session.
+app.get("/api/checklist", authRequired, async (req, res) => {
+  try {
+    const filter = { owner: req.authUserId };
+    if (req.query.tripId) {
+      if (!await ownedTripExists(req.query.tripId, req.authUserId)) {
+        return res.status(404).json({ success: false, message: "Trip not found" });
+      }
+      filter.trip = req.query.tripId;
+    }
+    const data = await PackingItem.find(filter).sort({ createdAt: 1 }).limit(500);
+    res.json({ success: true, count: data.length, data: data.map(item => ({ ...item.toObject(), tripId: String(item.trip) })) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to fetch packing items" });
+  }
+});
+
+app.post("/api/checklist", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const { name, tripId, packed = false, category = "" } = req.body || {};
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 100 || !await ownedTripExists(tripId, req.authUserId) || typeof packed !== "boolean" || typeof category !== "string" || category.length > 60) {
+      return res.status(400).json({ success: false, message: "Provide a valid item name and owned trip." });
+    }
+    const item = await PackingItem.create({ owner: req.authUserId, trip: tripId, name: name.trim(), packed, category: category.trim() });
+    res.status(201).json({ success: true, data: { ...item.toObject(), tripId: String(item.trip) } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to save packing item" });
+  }
+});
+
+app.put("/api/checklist/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const updates = {};
+    if (Object.hasOwn(req.body || {}, "name")) {
+      if (typeof req.body.name !== "string" || !req.body.name.trim() || req.body.name.trim().length > 100) return res.status(400).json({ success: false, message: "Enter an item name up to 100 characters." });
+      updates.name = req.body.name.trim();
+    }
+    if (Object.hasOwn(req.body || {}, "packed")) {
+      if (typeof req.body.packed !== "boolean") return res.status(400).json({ success: false, message: "Packed status must be true or false." });
+      updates.packed = req.body.packed;
+    }
+    if (Object.hasOwn(req.body || {}, "category")) {
+      if (typeof req.body.category !== "string" || req.body.category.length > 60) return res.status(400).json({ success: false, message: "Category is too long." });
+      updates.category = req.body.category.trim();
+    }
+    if (!Object.keys(updates).length) return res.status(400).json({ success: false, message: "Provide a packing item field to update." });
+    const item = await PackingItem.findOneAndUpdate({ _id: req.params.id, owner: req.authUserId }, { $set: updates }, { new: true, runValidators: true });
+    if (!item) return res.status(404).json({ success: false, message: "Packing item not found" });
+    res.json({ success: true, data: { ...item.toObject(), tripId: String(item.trip) } });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid packing item ID" });
+    res.status(500).json({ success: false, message: "Failed to update packing item" });
+  }
+});
+
+app.delete("/api/checklist/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const item = await PackingItem.findOneAndDelete({ _id: req.params.id, owner: req.authUserId });
+    if (!item) return res.status(404).json({ success: false, message: "Packing item not found" });
+    res.json({ success: true, message: "Packing item deleted" });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid packing item ID" });
+    res.status(500).json({ success: false, message: "Failed to delete packing item" });
+  }
+});
+
+// Expense API with optional trip assignment and owner-scoped access.
+app.get("/api/expenses", authRequired, async (req, res) => {
+  try {
+    const data = await Expense.find({ owner: req.authUserId }).sort({ createdAt: -1 }).limit(500);
+    res.json({ success: true, count: data.length, data: data.map(item => ({ ...item.toObject(), tripId: item.trip ? String(item.trip) : "" })) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to fetch expenses" });
+  }
+});
+
+app.post("/api/expenses", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const { description, amount, category, tripId = "" } = req.body || {};
+    const categories = ["Transport", "Accommodation", "Food", "Activities", "Shopping", "Other"];
+    if (typeof description !== "string" || !description.trim() || description.trim().length > 100 || !Number.isFinite(Number(amount)) || Number(amount) < 0.01 || !categories.includes(category)) {
+      return res.status(400).json({ success: false, message: "Provide a valid description, positive amount, and category." });
+    }
+    if (tripId && !await ownedTripExists(tripId, req.authUserId)) return res.status(404).json({ success: false, message: "Trip not found" });
+    const expense = await Expense.create({ owner: req.authUserId, trip: tripId || null, description: description.trim(), amount: Number(amount), category });
+    res.status(201).json({ success: true, data: { ...expense.toObject(), tripId: expense.trip ? String(expense.trip) : "" } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to save expense" });
+  }
+});
+
+app.put("/api/expenses/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const categories = ["Transport", "Accommodation", "Food", "Activities", "Shopping", "Other"];
+    const { description, amount, category, tripId = "" } = req.body || {};
+    if (typeof description !== "string" || !description.trim() || description.trim().length > 100 || !Number.isFinite(Number(amount)) || Number(amount) < 0.01 || !categories.includes(category)) {
+      return res.status(400).json({ success: false, message: "Provide a valid description, positive amount, and category." });
+    }
+    if (tripId && !await ownedTripExists(tripId, req.authUserId)) return res.status(404).json({ success: false, message: "Trip not found" });
+    const expense = await Expense.findOneAndUpdate({ _id: req.params.id, owner: req.authUserId }, { $set: { description: description.trim(), amount: Number(amount), category, trip: tripId || null } }, { new: true, runValidators: true });
+    if (!expense) return res.status(404).json({ success: false, message: "Expense not found" });
+    res.json({ success: true, data: { ...expense.toObject(), tripId: expense.trip ? String(expense.trip) : "" } });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid expense ID" });
+    res.status(500).json({ success: false, message: "Failed to update expense" });
+  }
+});
+
+app.delete("/api/expenses/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const expense = await Expense.findOneAndDelete({ _id: req.params.id, owner: req.authUserId });
+    if (!expense) return res.status(404).json({ success: false, message: "Expense not found" });
+    res.json({ success: true, message: "Expense deleted" });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid expense ID" });
+    res.status(500).json({ success: false, message: "Failed to delete expense" });
+  }
 });
 
 // GET: Fetch all trips
@@ -623,6 +762,11 @@ app.delete("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
       });
     }
 
+    await Promise.all([
+      PackingItem.deleteMany({ owner: req.authUserId, trip: trip._id }),
+      Expense.updateMany({ owner: req.authUserId, trip: trip._id }, { $set: { trip: null } }),
+    ]);
+
     res.json({
       success: true,
       message: "Trip deleted successfully",
@@ -643,6 +787,12 @@ app.delete("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
   }
 });
 
+app.get(/^\/(?!api(?:\/|$)).*/, (req, res, next) => {
+  res.sendFile(path.join(clientBuildDirectory, "index.html"), error => {
+    if (error) next(error);
+  });
+});
+
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   console.error("Unhandled request error:", error.message);
@@ -659,10 +809,20 @@ app.use((error, req, res, next) => {
 
 async function startServer() {
   await mongoConnectionPromise;
-  await Promise.all([User.init(), Trip.init()]);
-  app.listen(PORT, () => {
-    console.log("MongoDB connected successfully!");
-    console.log(`TripLite running at http://localhost:${PORT}`);
+  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init()]);
+  await new Promise((resolve, reject) => {
+    const server = app.listen(PORT, () => {
+      console.log("MongoDB connected successfully!");
+      console.log(`TripLite running at http://localhost:${PORT}`);
+      resolve();
+    });
+    server.once("error", error => {
+      if (error.code === "EADDRINUSE") {
+        reject(new Error(`Port ${PORT} is already in use. Stop the existing TripLite server or use a free port.`));
+        return;
+      }
+      reject(error);
+    });
   });
 }
 

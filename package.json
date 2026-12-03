@@ -5,7 +5,9 @@
   "main": "server/server.js",
   "scripts": {
     "start": "node server/server.js",
-   "dev": "nodemon --watch server --ext js,json server/server.js",
+    "dev": "nodemon --watch server --ext js,json server/server.js",
+    "dev:client": "vite --config client/vite.config.mjs --host 127.0.0.1",
+    "build": "vite build --config client/vite.config.mjs",
     "test": "node --test server/tests/auth.test.js"
   },
   "dependencies": {
@@ -16,9 +18,14 @@
     "express-rate-limit": "^8.7.1",
     "express-session": "^1.19.0",
     "mongoose": "^8.9.5",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
-    "nodemon": "^3.1.9"
+    "@vitejs/plugin-react": "^6.3.1",
+    "nodemon": "^3.1.9",
+    "vite": "^8.4.1"
   }
 }
