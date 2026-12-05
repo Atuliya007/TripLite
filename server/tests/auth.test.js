@@ -26,6 +26,7 @@ if (!configuredTestUri) {
   const signature = require("cookie-signature");
   const Trip = require("../models/trip");
   const User = require("../models/user");
+  const Invitation = require("../models/invitation");
   const { app } = require("../server");
 
   let server;
@@ -278,6 +279,111 @@ if (!configuredTestUri) {
     assert.ok(await Trip.findById(tripAId));
   });
 
+  test("trip dates reject past starts and invalid end order on the server", async () => {
+    const past = await clientA.request("/api/trips", { method: "POST", body: { name: "Past trip", destination: "Agra", startDate: "2000-01-01", endDate: "2000-01-02", travellers: 1, budget: 1000 } });
+    assert.equal(past.response.status, 400);
+    assert.match(past.result.message, /Past dates cannot be selected/);
+    const reversed = await clientA.request("/api/trips", { method: "POST", body: { name: "Reversed trip", destination: "Agra", startDate: "2027-01-02", endDate: "2027-01-01", travellers: 1, budget: 1000 } });
+    assert.equal(reversed.response.status, 400);
+  });
+
+  test("people discovery is private, searchable, and omits account secrets", async () => {
+    const anonymous = await new TestClient().request("/api/v1/users/discover?search=User");
+    assert.equal(anonymous.response.status, 401);
+    const found = await clientA.request("/api/v1/users/discover?search=user&page=1&limit=12");
+    assert.equal(found.response.status, 200);
+    assert.ok(found.result.data.users.some(person => person.id === String(userB._id)));
+    assert.equal(found.result.data.users.some(person => person.id === String(userA._id)), false);
+    assert.equal(Object.hasOwn(found.result.data.users[0], "email"), false);
+    assert.equal(Object.hasOwn(found.result.data.users[0], "passwordHash"), false);
+    assert.match(userA.username, /^user-a-/);
+  });
+
+  test("profile edits validate fields and remain private to the signed-in user", async () => {
+    const updated = await clientA.request("/api/auth/profile", { method: "PUT", body: { name: "Updated User A", username: "updated-user-a", age: 34, phone: "+91 98765 43210" } });
+    assert.equal(updated.response.status, 200);
+    assert.equal(updated.result.user.age, 34);
+    assert.equal(updated.result.user.phone, "+91 98765 43210");
+    assert.equal(Object.hasOwn(updated.result.user, "passwordHash"), false);
+    const invalidAge = await clientA.request("/api/auth/profile", { method: "PUT", body: { name: "Updated User A", username: "updated-user-a", age: 0, phone: "" } });
+    assert.equal(invalidAge.response.status, 400);
+    const stranger = await clientB.request("/api/auth/profile", { method: "PUT", body: { name: "Updated User A", username: "updated-user-a", age: 34, phone: "" } });
+    assert.equal(stranger.response.status, 409);
+    assert.equal((await User.findById(userB._id)).name, "User B");
+  });
+
+  test("invitations can be sent, accepted, cancelled, and queried by their participants", async () => {
+    const unauthenticated = await new TestClient().request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userB._id) },
+    });
+    assert.equal(unauthenticated.response.status, 401);
+
+    const selfInvite = await clientA.request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userA._id) },
+    });
+    assert.equal(selfInvite.response.status, 400);
+    const sent = await clientA.request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userB._id) },
+    });
+    assert.equal(sent.response.status, 201);
+    const invitationId = sent.result.data.id;
+    assert.equal((await clientA.request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userB._id) },
+    })).response.status, 409);
+    const received = await clientB.request("/api/v1/invitations/received");
+    assert.equal(received.result.data[0].user.id, String(userA._id));
+    assert.equal((await clientB.request("/api/v1/invitations/count")).result.data.count, 1);
+
+    const forbidden = await clientA.request(`/api/v1/invitations/${invitationId}/accept`, { method: "PATCH", body: {} });
+    assert.equal(forbidden.response.status, 404);
+    const accepted = await clientB.request(`/api/v1/invitations/${invitationId}/accept`, { method: "PATCH", body: {} });
+    assert.equal(accepted.response.status, 200);
+    assert.equal((await clientB.request("/api/v1/invitations/count")).result.data.count, 0);
+    const connected = await clientA.request(`/api/v1/users/${userB._id}`);
+    assert.equal(connected.result.data.status, "connected");
+    assert.equal((await clientA.request("/api/v1/invitations/sent")).result.data[0].status, "accepted");
+    assert.equal((await Invitation.findById(invitationId)).status, "accepted");
+  });
+
+  test("accepted connections can collaborate with owner-managed viewer and editor permissions", async () => {
+    const added = await clientA.request(`/api/trips/${tripAId}/collaborators`, { method: "POST", body: { userId: String(userB._id), role: "editor" } });
+    assert.equal(added.response.status, 200);
+    const shared = await clientB.request(`/api/trips/${tripAId}`);
+    assert.equal(shared.response.status, 200);
+    assert.equal(shared.result.data.accessRole, "editor");
+    assert.equal(shared.result.data.isOwner, false);
+    const edited = await clientB.request(`/api/trips/${tripAId}`, { method: "PUT", body: { itinerary: [{ date: "2027-01-10", activities: [{ name: "Visit a museum" }] }] } });
+    assert.equal(edited.response.status, 200);
+    const viewer = await clientA.request(`/api/trips/${tripAId}/collaborators`, { method: "POST", body: { userId: String(userB._id), role: "viewer" } });
+    assert.equal(viewer.response.status, 200);
+    const denied = await clientB.request(`/api/trips/${tripAId}`, { method: "PUT", body: { name: "Unauthorized viewer edit" } });
+    assert.equal(denied.response.status, 403);
+    const forbiddenManagement = await clientB.request(`/api/trips/${tripAId}/collaborators/${userA._id}`, { method: "DELETE", body: {} });
+    assert.equal(forbiddenManagement.response.status, 404);
+  });
+
+  test("rejected invitations can be sent again and then cancelled by their sender", async () => {
+    const clientC = new TestClient();
+    const registeredC = await clientC.register("User C", "userc@example.test", password);
+    const rejected = await clientC.request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userA._id) },
+    });
+    assert.equal(rejected.response.status, 201);
+    const invitationId = rejected.result.data.id;
+    const noLongerPending = await clientA.request(`/api/v1/invitations/${invitationId}/reject`, { method: "PATCH", body: {} });
+    assert.equal(noLongerPending.response.status, 200);
+    const resent = await clientC.request("/api/v1/invitations", {
+      method: "POST", body: { receiverId: String(userA._id) },
+    });
+    assert.equal(resent.response.status, 200);
+    assert.equal(resent.result.data.id, invitationId);
+    const forbidden = await clientA.request(`/api/v1/invitations/${invitationId}/cancel`, { method: "PATCH", body: {} });
+    assert.equal(forbidden.response.status, 404);
+    const cancelled = await clientC.request(`/api/v1/invitations/${invitationId}/cancel`, { method: "PATCH", body: {} });
+    assert.equal(cancelled.response.status, 200);
+    assert.equal((await Invitation.findById(invitationId)).status, "cancelled");
+  });
+
   test("versioned checklist API creates, updates, lists, and deletes owner-scoped items", async () => {
     const created = await clientA.request("/api/v1/checklist", {
       method: "POST", body: { name: "Passport", tripId: tripAId, packed: false, category: "Documents" },
@@ -320,6 +426,21 @@ if (!configuredTestUri) {
     const removed = await clientA.request(`/api/v1/expenses/${expenseAId}`, { method: "DELETE", body: {} });
     assert.equal(removed.response.status, 200);
     assert.equal((await clientA.request("/api/v1/expenses")).result.count, 0);
+  });
+
+  test("owned trips update their dates and disappear after deletion", async () => {
+    const updated = await clientA.request(`/api/v1/trips/${tripAId}`, {
+      method: "PUT",
+      body: { startDate: "2027-01-11", endDate: "2027-01-14" },
+    });
+    assert.equal(updated.response.status, 200);
+    assert.equal(String(updated.result.data.startDate).slice(0, 10), "2027-01-11");
+    assert.equal(String(updated.result.data.endDate).slice(0, 10), "2027-01-14");
+    const persisted = await clientA.request(`/api/v1/trips/${tripAId}`);
+    assert.equal(String(persisted.result.data.startDate).slice(0, 10), "2027-01-11");
+    const removed = await clientA.request(`/api/v1/trips/${tripAId}`, { method: "DELETE", body: {} });
+    assert.equal(removed.response.status, 200);
+    assert.equal((await clientA.request("/api/v1/trips")).result.count, 0);
   });
 
   test("ownerless legacy trips remain intact and hidden", async () => {

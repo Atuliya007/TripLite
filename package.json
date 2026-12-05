@@ -8,7 +8,7 @@
     "dev": "nodemon --watch server --ext js,json server/server.js",
     "dev:client": "vite --config client/vite.config.mjs --host 127.0.0.1",
     "build": "vite build --config client/vite.config.mjs",
-    "test": "node --test server/tests/auth.test.js"
+    "test": "node --test server/tests/auth.test.js client/src/pages/calendarModel.test.mjs client/src/pages/checklistModel.test.mjs client/src/pages/budgetModel.test.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

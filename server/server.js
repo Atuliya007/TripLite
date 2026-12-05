@@ -15,6 +15,7 @@ const Trip = require("./models/trip");
 const User = require("./models/user");
 const PackingItem = require("./models/packing-item");
 const Expense = require("./models/expense");
+const Invitation = require("./models/invitation");
 const uploadDirectory = path.join(__dirname, "..", "uploads");
 const profileUpload = multer({
   storage: multer.memoryStorage(),
@@ -36,6 +37,18 @@ if (Number.isInteger(proxyHops) && proxyHops > 0) {
   app.set("trust proxy", proxyHops);
 }
 const PORT = process.env.PORT || 3000;
+const weatherCache = new Map();
+
+async function cachedJson(key, url, ttlMs = 30 * 60 * 1000) {
+  const cached = weatherCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const response = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { "User-Agent": "TripLite travel planner" } });
+  if (!response.ok) throw new Error(`Weather provider returned ${response.status}`);
+  const value = await response.json();
+  if (weatherCache.size > 300) weatherCache.clear();
+  weatherCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  return value;
+}
 
 const MONGODB_URI =
   process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/triplite";
@@ -66,6 +79,13 @@ const authRateLimit = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: "Too many authentication attempts. Try again later." },
 });
+const travelDataRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Travel data requests are temporarily limited. Try again shortly." },
+});
 
 const dummyPasswordHashPromise = bcrypt.hash(
   "TripLite-invalid-account-placeholder",
@@ -89,6 +109,13 @@ function parseDateOnly(value) {
   }
 
   return date;
+}
+
+function todayDateOnly() {
+  const zone = process.env.APP_TIME_ZONE || "Asia/Kolkata";
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
 app.use(express.json({ limit: "20kb" }));
@@ -130,12 +157,34 @@ app.use((req, res, next) => {
 });
 
 function safeUser(user) {
-  return { id: String(user._id), name: user.name, email: user.email, profileImage: user.profileImage || null };
+  const id = String(user._id);
+  return {
+    id,
+    name: user.name,
+    email: user.email,
+    username: user.username || `traveller-${id.slice(-6)}`,
+    profileImage: user.profileImage || null,
+    age: user.age ?? null,
+    phone: user.phone || "",
+    createdAt: user.createdAt || null,
+  };
 }
 
-function safeTrip(trip) {
+function usernameFor(name, id) {
+  const slug = name.normalize("NFKD").toLowerCase()
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 30) || "traveller";
+  return `${slug}-${String(id).slice(-6)}`;
+}
+
+function safeTrip(trip, currentUserId) {
   const result = trip.toObject ? trip.toObject() : { ...trip };
+  result.isOwner = String(trip.owner || "") === String(currentUserId);
+  result.accessRole = result.isOwner ? "owner" : (trip.collaborators || []).find(item => String(item.user?._id || item.user) === String(currentUserId))?.role || "viewer";
   delete result.owner;
+  delete result.collaborators;
   return result;
 }
 
@@ -233,10 +282,7 @@ app.post("/api/auth/register", authRateLimit, csrfRequired, profileUpload.single
       if (!imageType) {
         return res.status(400).json({ success: false, message: "Choose a valid JPEG, PNG, WebP or GIF image." });
       }
-      await fs.mkdir(uploadDirectory, { recursive: true });
       const filename = `${crypto.randomUUID()}.${imageType.extension}`;
-      savedImagePath = path.join(uploadDirectory, filename);
-      await fs.writeFile(savedImagePath, req.file.buffer, { flag: "wx", mode: 0o644 });
       profileImage = `/api/profile-image/${filename}`;
     }
     const { name, email, password, passwordConfirmation } = req.body || {};
@@ -253,7 +299,10 @@ app.post("/api/auth/register", authRateLimit, csrfRequired, profileUpload.single
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
-    const user = await User.create({ name: name.trim(), email: normalizedEmail, passwordHash, profileImage });
+    const user = new User({ name: name.trim(), email: normalizedEmail, passwordHash, profileImage,
+      ...(req.file ? { profileImageData: req.file.buffer, profileImageContentType: detectImage(req.file.buffer).contentType } : {}) });
+    user.username = usernameFor(user.name, user._id);
+    await user.save();
     createdUserId = user._id;
     const csrfToken = await regenerateSession(req, user);
     res.status(201).json({ success: true, user: safeUser(user), csrfToken });
@@ -272,8 +321,14 @@ app.get("/api/profile-image/:filename", authRequired, async (req, res) => {
   try {
     const filename = req.params.filename;
     if (!/^[a-f0-9-]+\.(?:jpg|png|webp|gif)$/.test(filename)) return res.sendStatus(404);
-    const user = await User.findById(req.authUserId).select("profileImage");
-    if (!user || user.profileImage !== `/api/profile-image/${filename}`) return res.sendStatus(404);
+    const owner = await User.findOne({ _id: req.authUserId, profileImage: `/api/profile-image/${filename}` }).select("+profileImageData +profileImageContentType");
+    if (!owner) return res.sendStatus(404);
+    if (owner.profileImageData?.length) {
+      const imageType = detectImage(owner.profileImageData);
+      if (!imageType) return res.sendStatus(404);
+      res.set({ "Content-Type": imageType.contentType, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store" });
+      return res.send(owner.profileImageData);
+    }
     const imagePath = path.join(uploadDirectory, filename);
     const imageType = detectImage(await fs.readFile(imagePath));
     if (!imageType) return res.sendStatus(404);
@@ -289,6 +344,34 @@ app.get("/api/profile-image/:filename", authRequired, async (req, res) => {
     if (error.code === "ENOENT") return res.sendStatus(404);
     console.error("Profile image lookup failed:", error.message);
     return res.sendStatus(500);
+  }
+});
+
+app.put("/api/auth/profile", authRequired, csrfRequired, profileUpload.single("profileImage"), async (req, res) => {
+  try {
+    const { name, username, age, phone } = req.body || {};
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 80) return res.status(400).json({ success: false, message: "Name must be between 1 and 80 characters." });
+    const normalizedUsername = typeof username === "string" ? username.trim().toLowerCase() : "";
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(normalizedUsername) || normalizedUsername.length < 3 || normalizedUsername.length > 40) return res.status(400).json({ success: false, message: "Username must be 3–40 characters using letters, numbers, and single hyphens." });
+    const parsedAge = age === "" || age == null ? null : Number(age);
+    if (parsedAge !== null && (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120)) return res.status(400).json({ success: false, message: "Age must be a whole number from 1 to 120." });
+    const normalizedPhone = typeof phone === "string" ? phone.trim() : "";
+    if (normalizedPhone.length > 20 || (normalizedPhone && !/^\+?[0-9 ()-]{7,20}$/.test(normalizedPhone))) return res.status(400).json({ success: false, message: "Enter a valid phone number." });
+    const update = { name: name.trim(), username: normalizedUsername, age: parsedAge, phone: normalizedPhone };
+    if (req.file) {
+      const imageType = detectImage(req.file.buffer);
+      if (!imageType) return res.status(400).json({ success: false, message: "Choose a valid JPEG, PNG, WebP or GIF image." });
+      update.profileImage = `/api/profile-image/${crypto.randomUUID()}.${imageType.extension}`;
+      update.profileImageData = req.file.buffer;
+      update.profileImageContentType = imageType.contentType;
+    }
+    const user = await User.findByIdAndUpdate(req.authUserId, { $set: update }, { new: true, runValidators: true });
+    if (!user) return res.status(404).json({ success: false, message: "Account not found." });
+    res.json({ success: true, user: safeUser(user) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ success: false, message: "That username is already taken." });
+    console.error("Profile update failed:", error.message);
+    res.status(500).json({ success: false, message: "Could not update your profile." });
   }
 });
 
@@ -356,6 +439,254 @@ app.get("/api/health", (req, res) => {
         : "disconnected",
   });
 });
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function invitationPairKey(firstId, secondId) {
+  return [String(firstId), String(secondId)].sort().join(":");
+}
+
+function publicProfile(user) {
+  const id = String(user._id || user.id);
+  return {
+    id,
+    name: user.name,
+    username: user.username || `traveller-${id.slice(-6)}`,
+    profileImage: null,
+  };
+}
+
+function relationshipFor(invitation, currentUserId) {
+  if (!invitation) return { status: "none", invitationId: null };
+  if (invitation.status === "accepted") return { status: "connected", invitationId: String(invitation._id) };
+  if (invitation.status !== "pending") return { status: "none", invitationId: null };
+  return {
+    status: String(invitation.sender) === String(currentUserId) ? "sent" : "received",
+    invitationId: String(invitation._id),
+  };
+}
+
+app.get("/api/users/discover", authRequired, async (req, res) => {
+  try {
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (search.length > 80 || /[\u0000-\u001f]/.test(search)) {
+      return res.status(400).json({ success: false, message: "Search must be 80 characters or fewer." });
+    }
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 12);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1) {
+      return res.status(400).json({ success: false, message: "Page and limit must be positive whole numbers." });
+    }
+    const safeLimit = Math.min(limit, 30);
+    const filter = { _id: { $ne: req.authUserId } };
+    if (search) {
+      const pattern = new RegExp(escapeRegex(search), "i");
+      filter.$or = [{ name: pattern }, { username: pattern }];
+    }
+    const [total, users] = await Promise.all([
+      User.countDocuments(filter),
+      User.find(filter).select("name username").sort({ name: 1, _id: 1 })
+        .skip((page - 1) * safeLimit).limit(safeLimit),
+    ]);
+    const keys = users.map(user => invitationPairKey(req.authUserId, user._id));
+    const invitations = await Invitation.find({ pairKey: { $in: keys } }).select("sender receiver status pairKey");
+    const byPair = new Map(invitations.map(invitation => [invitation.pairKey, invitation]));
+    res.json({
+      success: true,
+      data: {
+        users: users.map(user => ({
+          ...publicProfile(user),
+          ...relationshipFor(byPair.get(invitationPairKey(req.authUserId, user._id)), req.authUserId),
+        })),
+        page,
+        limit: safeLimit,
+        total,
+        pages: Math.ceil(total / safeLimit),
+      },
+    });
+  } catch (error) {
+    console.error("People discovery failed:", error.message);
+    res.status(500).json({ success: false, message: "Could not search people." });
+  }
+});
+
+app.get("/api/users/:id", authRequired, async (req, res) => {
+  try {
+    if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid user ID." });
+    if (String(req.params.id) === String(req.authUserId)) return res.status(404).json({ success: false, message: "User not found." });
+    const user = await User.findById(req.params.id).select("name username");
+    if (!user) return res.status(404).json({ success: false, message: "User not found." });
+    const invitation = await Invitation.findOne({ pairKey: invitationPairKey(req.authUserId, user._id) }).select("sender receiver status");
+    res.json({ success: true, data: { ...publicProfile(user), ...relationshipFor(invitation, req.authUserId) } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load this profile." });
+  }
+});
+
+app.get("/api/users/connections", authRequired, async (req, res) => {
+  try {
+    const connections = await Invitation.find({ $or: [{ sender: req.authUserId }, { receiver: req.authUserId }], status: "accepted" }).select("sender receiver");
+    const ids = connections.map(item => String(item.sender) === String(req.authUserId) ? item.receiver : item.sender);
+    const users = await User.find({ _id: { $in: ids } }).select("name username profileImage").sort({ name: 1 });
+    res.json({ success: true, data: users.map(publicProfile) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load your connections." });
+  }
+});
+
+app.get("/api/trips/:id/collaborators", authRequired, async (req, res) => {
+  try {
+    const trip = await Trip.findOne({ _id: req.params.id, owner: req.authUserId }).populate("collaborators.user", "name username profileImage");
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    res.json({ success: true, data: trip.collaborators.map(item => ({ id: String(item.user._id), name: item.user.name, username: item.user.username, profileImage: item.user.profileImage || null, role: item.role, addedAt: item.addedAt })) });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid trip ID." });
+    res.status(500).json({ success: false, message: "Could not load trip collaborators." });
+  }
+});
+
+app.post("/api/trips/:id/collaborators", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const { userId, role = "viewer" } = req.body || {};
+    if (!validObjectId(userId) || !["viewer", "editor"].includes(role)) return res.status(400).json({ success: false, message: "Choose a valid connection and access role." });
+    const trip = await Trip.findOne({ _id: req.params.id, owner: req.authUserId });
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    if (String(userId) === String(req.authUserId)) return res.status(400).json({ success: false, message: "You already own this trip." });
+    if (!await Invitation.exists({ pairKey: invitationPairKey(req.authUserId, userId), status: "accepted" })) return res.status(403).json({ success: false, message: "Only accepted connections can collaborate on a trip." });
+    const existing = trip.collaborators.find(item => String(item.user) === String(userId));
+    if (existing) existing.role = role;
+    else trip.collaborators.push({ user: userId, role });
+    await trip.save();
+    res.json({ success: true, message: existing ? "Collaborator role updated." : "Collaborator added." });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid trip or user ID." });
+    res.status(500).json({ success: false, message: "Could not update trip collaborators." });
+  }
+});
+
+app.delete("/api/trips/:id/collaborators/:userId", authRequired, csrfRequired, async (req, res) => {
+  try {
+    if (!validObjectId(req.params.userId)) return res.status(400).json({ success: false, message: "Invalid user ID." });
+    const trip = await Trip.findOneAndUpdate({ _id: req.params.id, owner: req.authUserId }, { $pull: { collaborators: { user: req.params.userId } } }, { new: true });
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    res.json({ success: true, message: "Collaborator removed." });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid trip ID." });
+    res.status(500).json({ success: false, message: "Could not remove collaborator." });
+  }
+});
+
+app.post("/api/invitations", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const receiverId = req.body?.receiverId;
+    if (!validObjectId(receiverId)) return res.status(400).json({ success: false, message: "Provide a valid user ID." });
+    if (String(receiverId) === String(req.authUserId)) return res.status(400).json({ success: false, message: "You cannot invite yourself." });
+    const receiver = await User.findById(receiverId).select("_id");
+    if (!receiver) return res.status(404).json({ success: false, message: "User not found." });
+    const pairKey = invitationPairKey(req.authUserId, receiverId);
+    const existing = await Invitation.findOne({ pairKey });
+    if (existing?.status === "accepted") return res.status(409).json({ success: false, message: "You are already connected." });
+    if (existing?.status === "pending") {
+      const reciprocal = String(existing.sender) !== String(req.authUserId);
+      return res.status(409).json({
+        success: false,
+        message: reciprocal ? "This person has already invited you." : "Invitation already sent.",
+        relationship: reciprocal ? "received" : "sent",
+        invitationId: String(existing._id),
+      });
+    }
+    if (existing) {
+      const reopened = await Invitation.findOneAndUpdate(
+        { _id: existing._id, status: { $in: ["rejected", "cancelled"] } },
+        { $set: { sender: req.authUserId, receiver: receiverId, status: "pending" } },
+        { new: true, runValidators: true },
+      );
+      if (!reopened) return res.status(409).json({ success: false, message: "Invitation status changed. Refresh and try again." });
+      return res.json({ success: true, data: { id: String(reopened._id), status: reopened.status } });
+    }
+    try {
+      const invitation = await Invitation.create({ pairKey, sender: req.authUserId, receiver: receiverId, status: "pending" });
+      return res.status(201).json({ success: true, data: { id: String(invitation._id), status: invitation.status } });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      const raced = await Invitation.findOne({ pairKey });
+      const reciprocal = raced && String(raced.sender) !== String(req.authUserId);
+      return res.status(409).json({
+        success: false,
+        message: reciprocal ? "This person has already invited you." : "Invitation already sent.",
+        relationship: reciprocal ? "received" : "sent",
+        invitationId: raced ? String(raced._id) : null,
+      });
+    }
+  } catch (error) {
+    console.error("Invitation send failed:", error.message);
+    res.status(500).json({ success: false, message: "Could not send the invitation." });
+  }
+});
+
+app.get("/api/invitations/received", authRequired, async (req, res) => {
+  try {
+    const invitations = await Invitation.find({ receiver: req.authUserId, status: "pending" })
+      .populate({ path: "sender", select: "name username" })
+      .sort({ createdAt: -1 }).limit(200);
+    res.json({ success: true, data: invitations.map(invitation => ({
+      id: String(invitation._id), status: invitation.status, createdAt: invitation.createdAt,
+      user: invitation.sender ? publicProfile(invitation.sender) : null,
+    })).filter(item => item.user) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load received invitations." });
+  }
+});
+
+app.get("/api/invitations/sent", authRequired, async (req, res) => {
+  try {
+    const invitations = await Invitation.find({ sender: req.authUserId })
+      .populate({ path: "receiver", select: "name username" })
+      .sort({ updatedAt: -1 }).limit(200);
+    res.json({ success: true, data: invitations.map(invitation => ({
+      id: String(invitation._id), status: invitation.status, createdAt: invitation.createdAt,
+      user: invitation.receiver ? publicProfile(invitation.receiver) : null,
+    })).filter(item => item.user) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load sent invitations." });
+  }
+});
+
+app.get("/api/invitations/count", authRequired, async (req, res) => {
+  try {
+    const count = await Invitation.countDocuments({ receiver: req.authUserId, status: "pending" });
+    res.json({ success: true, data: { count } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load invitation count." });
+  }
+});
+
+async function transitionInvitation(req, res, nextStatus, actorField) {
+  try {
+    if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid invitation ID." });
+    const invitation = await Invitation.findById(req.params.id);
+    if (!invitation || String(invitation[actorField]) !== String(req.authUserId)) {
+      return res.status(404).json({ success: false, message: "Invitation not found." });
+    }
+    if (invitation.status !== "pending") return res.status(409).json({ success: false, message: "This invitation is no longer pending." });
+    const changed = await Invitation.findOneAndUpdate(
+      { _id: invitation._id, [actorField]: req.authUserId, status: "pending" },
+      { $set: { status: nextStatus } },
+      { new: true, runValidators: true },
+    );
+    if (!changed) return res.status(409).json({ success: false, message: "Invitation status changed. Refresh and try again." });
+    return res.json({ success: true, data: { id: String(changed._id), status: changed.status } });
+  } catch (error) {
+    console.error("Invitation update failed:", error.message);
+    return res.status(500).json({ success: false, message: "Could not update the invitation." });
+  }
+}
+
+app.patch("/api/invitations/:id/accept", authRequired, csrfRequired, (req, res) => transitionInvitation(req, res, "accepted", "receiver"));
+app.patch("/api/invitations/:id/reject", authRequired, csrfRequired, (req, res) => transitionInvitation(req, res, "rejected", "receiver"));
+app.patch("/api/invitations/:id/cancel", authRequired, csrfRequired, (req, res) => transitionInvitation(req, res, "cancelled", "sender"));
 
 function validObjectId(value) {
   return mongoose.isValidObjectId(value);
@@ -488,12 +819,12 @@ app.delete("/api/expenses/:id", authRequired, csrfRequired, async (req, res) => 
 // GET: Fetch all trips
 app.get("/api/trips", authRequired, async (req, res) => {
   try {
-    const trips = await Trip.find({ owner: req.authUserId }).sort({ createdAt: -1 });
+    const trips = await Trip.find({ $or: [{ owner: req.authUserId }, { "collaborators.user": req.authUserId }] }).select("+owner").sort({ createdAt: -1 });
 
     res.json({
       success: true,
       count: trips.length,
-      data: trips.map(safeTrip),
+      data: trips.map(trip => safeTrip(trip, req.authUserId)),
     });
   } catch (error) {
     res.status(500).json({
@@ -505,19 +836,65 @@ app.get("/api/trips", authRequired, async (req, res) => {
 
 app.get("/api/trips/:id", authRequired, async (req, res) => {
   try {
-    const trip = await Trip.findOne({
-      _id: req.params.id,
-      owner: req.authUserId,
-    });
+    const trip = await Trip.findOne({ _id: req.params.id, $or: [{ owner: req.authUserId }, { "collaborators.user": req.authUserId }] }).select("+owner");
     if (!trip) {
       return res.status(404).json({ success: false, message: "Trip not found" });
     }
-    res.json({ success: true, data: safeTrip(trip) });
+    res.json({ success: true, data: safeTrip(trip, req.authUserId) });
   } catch (error) {
     if (error.name === "CastError") {
       return res.status(400).json({ success: false, message: "Invalid trip ID" });
     }
     res.status(500).json({ success: false, message: "Failed to fetch trip" });
+  }
+});
+
+app.get("/api/trips/:id/weather", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const trip = await Trip.findOne({ _id: req.params.id, $or: [{ owner: req.authUserId }, { "collaborators.user": req.authUserId }] });
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    let latitude = trip.location?.latitude;
+    let longitude = trip.location?.longitude;
+    let label = trip.location?.label;
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      const geo = await cachedJson(`geo:${trip.destination.toLowerCase()}`, `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trip.destination)}&count=1&language=en&format=json`);
+      const place = geo.results?.[0];
+      if (!place) return res.json({ success: true, data: { locationFound: false, forecastAvailable: false, forecast: [], message: "We could not find weather data for this destination." } });
+      latitude = place.latitude; longitude = place.longitude; label = [place.name, place.admin1, place.country].filter(Boolean).join(", ");
+      trip.location = { latitude, longitude, label };
+      await trip.save();
+    }
+    const forecastData = await cachedJson(`weather:${latitude.toFixed(3)}:${longitude.toFixed(3)}`, `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=16`);
+    const daily = forecastData.daily || {};
+    const forecast = (daily.time || []).map((date, index) => ({ date, code: daily.weather_code?.[index], high: daily.temperature_2m_max?.[index], low: daily.temperature_2m_min?.[index], rainProbability: daily.precipitation_probability_max?.[index] })).filter(day => day.date >= trip.startDate.toISOString().slice(0, 10) && day.date <= trip.endDate.toISOString().slice(0, 10));
+    const forecastAvailable = forecast.length > 0;
+    res.json({ success: true, data: { locationFound: true, location: { latitude, longitude, label }, current: forecastData.current || null, forecast, forecastAvailable, forecastUnavailable: !forecastAvailable ? "A reliable daily forecast is not available for those trip dates yet." : "", attribution: "Weather data by Open-Meteo" } });
+  } catch (error) {
+    console.error("Trip weather lookup failed:", error.message);
+    res.status(503).json({ success: false, message: "Weather is temporarily unavailable. Please try again later." });
+  }
+});
+
+app.get("/api/trips/:id/places", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const trip = await Trip.findOne({ _id: req.params.id, $or: [{ owner: req.authUserId }, { "collaborators.user": req.authUserId }] });
+    if (!trip) return res.status(404).json({ success: false, message: "Trip not found." });
+    let { latitude, longitude } = trip.location || {};
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      const geo = await cachedJson(`geo:${trip.destination.toLowerCase()}`, `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trip.destination)}&count=1&language=en&format=json`);
+      const place = geo.results?.[0];
+      if (!place) return res.json({ success: true, data: { places: [], message: "We could not resolve this destination to find nearby places." } });
+      latitude = place.latitude; longitude = place.longitude;
+      trip.location = { latitude, longitude, label: [place.name, place.admin1, place.country].filter(Boolean).join(", ") };
+      await trip.save();
+    }
+    const query = `[out:json][timeout:8];(node["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});way["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});node["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});way["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});node["leisure"="beach_resort"](around:12000,${latitude},${longitude});node["natural"="beach"](around:12000,${latitude},${longitude});way["natural"="beach"](around:12000,${latitude},${longitude});node["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude});way["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude}););out center tags 40;`;
+    const data = await cachedJson(`places:${latitude.toFixed(2)}:${longitude.toFixed(2)}`, `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`, 6 * 60 * 60 * 1000);
+    const places = (data.elements || []).map(item => ({ id: String(item.id), name: item.tags?.name || item.tags?.["name:en"] || "Unnamed place", type: item.tags?.tourism || item.tags?.historic || item.tags?.amenity || item.tags?.natural || "attraction", latitude: item.lat ?? item.center?.lat ?? latitude, longitude: item.lon ?? item.center?.lon ?? longitude })).filter(item => item.name !== "Unnamed place").slice(0, 40);
+    res.json({ success: true, data: { places, source: "OpenStreetMap contributors", message: places.length ? "" : "No named attractions were found near this destination." } });
+  } catch (error) {
+    console.error("Place search failed:", error.message);
+    res.status(503).json({ success: false, message: "Nearby places are temporarily unavailable. Please try again later." });
   }
 });
 
@@ -572,11 +949,21 @@ app.post("/api/trips", authRequired, csrfRequired, async (req, res) => {
     const start = parseDateOnly(startDate);
     const end = parseDateOnly(endDate);
 
-    if (!start || !end || end < start) {
+    if (!start || !end || end < start || startDate < todayDateOnly()) {
       return res.status(400).json({
         success: false,
-        message: "Please provide valid trip dates",
+        message: startDate < todayDateOnly() ? "Past dates cannot be selected for a new trip." : "Please provide valid trip dates",
       });
+    }
+
+    let location = null;
+    try {
+      if (process.env.NODE_ENV === "test") throw new Error("Skipping external destination lookup in tests.");
+      const geo = await cachedJson(`geo:${destination.trim().toLowerCase()}`, `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(destination.trim())}&count=1&language=en&format=json`, 24 * 60 * 60 * 1000);
+      const place = geo.results?.[0];
+      if (place) location = { latitude: place.latitude, longitude: place.longitude, label: [place.name, place.admin1, place.country].filter(Boolean).join(", ") };
+    } catch (error) {
+      if (process.env.NODE_ENV !== "test") console.warn("Destination geocoding was unavailable while creating a trip:", error.message);
     }
 
     const trip = await Trip.create({
@@ -587,12 +974,13 @@ app.post("/api/trips", authRequired, csrfRequired, async (req, res) => {
       endDate: end,
       travellers: Number(travellers),
       budget: Number(budget),
+      ...(location ? { location } : {}),
     });
 
     res.status(201).json({
       success: true,
       message: "Trip created successfully",
-      data: safeTrip(trip),
+      data: safeTrip(trip, req.authUserId),
     });
   } catch (error) {
     if (error.name === "ValidationError") {
@@ -626,6 +1014,7 @@ app.put("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
       "endDate",
       "travellers",
       "budget",
+      "itinerary",
     ];
 
     const updates = {};
@@ -633,6 +1022,12 @@ app.put("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
         updates[field] = req.body[field];
+      }
+    }
+
+    if (updates.itinerary !== undefined) {
+      if (!Array.isArray(updates.itinerary) || updates.itinerary.length > 60 || updates.itinerary.some(day => !day || typeof day !== "object" || typeof day.date !== "string" || !Array.isArray(day.activities) || day.activities.length > 20 || day.activities.some(activity => !activity || typeof activity.name !== "string" || !activity.name.trim() || activity.name.length > 120))) {
+        return res.status(400).json({ success: false, message: "Provide a valid itinerary with named activities." });
       }
     }
 
@@ -699,10 +1094,7 @@ app.put("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
       }
     }
 
-    const existingTrip = await Trip.findOne({
-      _id: req.params.id,
-      owner: req.authUserId,
-    });
+    const existingTrip = await Trip.findOne({ _id: req.params.id, $or: [{ owner: req.authUserId }, { "collaborators.user": req.authUserId }] }).select("+owner");
 
     if (!existingTrip) {
       return res.status(404).json({
@@ -710,9 +1102,19 @@ app.put("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
         message: "Trip not found",
       });
     }
+    const isOwner = String(existingTrip.owner) === String(req.authUserId);
+    const collaboratorRole = existingTrip.collaborators.find(item => String(item.user) === String(req.authUserId))?.role;
+    if (!isOwner && collaboratorRole !== "editor") return res.status(403).json({ success: false, message: "You have view-only access to this trip." });
 
     const finalStart = updates.startDate || existingTrip.startDate;
     const finalEnd = updates.endDate || existingTrip.endDate;
+
+    if (updates.startDate && updates.startDate.getTime() !== new Date(existingTrip.startDate).getTime() && updates.startDate.toISOString().slice(0, 10) < todayDateOnly()) {
+      return res.status(400).json({ success: false, message: "Past dates cannot be selected for a new trip." });
+    }
+    if (updates.endDate && updates.endDate.getTime() !== new Date(existingTrip.endDate).getTime() && updates.endDate.toISOString().slice(0, 10) < todayDateOnly()) {
+      return res.status(400).json({ success: false, message: "Past dates cannot be selected for a new trip." });
+    }
 
     if (finalEnd < finalStart) {
       return res.status(400).json({
@@ -722,15 +1124,15 @@ app.put("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
     }
 
     const trip = await Trip.findOneAndUpdate(
-      { _id: req.params.id, owner: req.authUserId },
+      { _id: req.params.id, $or: [{ owner: req.authUserId }, { collaborators: { $elemMatch: { user: req.authUserId, role: "editor" } } }] },
       updates,
       { new: true, runValidators: true }
-    );
+    ).select("+owner");
 
     res.json({
       success: true,
       message: "Trip updated successfully",
-      data: safeTrip(trip),
+      data: safeTrip(trip, req.authUserId),
     });
   } catch (error) {
     if (error.name === "CastError") {
@@ -753,7 +1155,7 @@ app.delete("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
     const trip = await Trip.findOneAndDelete({
       _id: req.params.id,
       owner: req.authUserId,
-    });
+    }).select("+owner");
 
     if (!trip) {
       return res.status(404).json({
@@ -770,7 +1172,7 @@ app.delete("/api/trips/:id", authRequired, csrfRequired, async (req, res) => {
     res.json({
       success: true,
       message: "Trip deleted successfully",
-      data: safeTrip(trip),
+      data: safeTrip(trip, req.authUserId),
     });
   } catch (error) {
     if (error.name === "CastError") {
@@ -809,7 +1211,7 @@ app.use((error, req, res, next) => {
 
 async function startServer() {
   await mongoConnectionPromise;
-  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init()]);
+  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init(), Invitation.init()]);
   await new Promise((resolve, reject) => {
     const server = app.listen(PORT, () => {
       console.log("MongoDB connected successfully!");
