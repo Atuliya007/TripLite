@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest } from '../services/api.js';
 
 const condition = code => code === 0 ? 'Clear' : [1,2,3].includes(code) ? 'Partly cloudy' : [45,48].includes(code) ? 'Fog' : [51,53,55,56,57].includes(code) ? 'Drizzle' : [61,63,65,66,67,80,81,82].includes(code) ? 'Rain' : [71,73,75,77,85,86].includes(code) ? 'Snow' : [95,96,99].includes(code) ? 'Thunderstorm' : 'Forecast';
@@ -15,7 +15,10 @@ export default function DiscoverDestinations({ onPlan }) {
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState('');
+  const [weatherError, setWeatherError] = useState('');
+  const [placesError, setPlacesError] = useState('');
   const [savedLoading, setSavedLoading] = useState(true);
+  const detailRequestRef = useRef({ key: '', promise: null });
 
   async function loadSaved() {
     setSavedLoading(true);
@@ -39,15 +42,30 @@ export default function DiscoverDestinations({ onPlan }) {
   }
 
   async function choose(place) {
-    setSelected(place); setWeather(null); setPlaces([]); setDetailLoading(true); setError('');
-    try {
-      const [w, p] = await Promise.all([
-        apiRequest(`/api/v1/destinations/weather?latitude=${place.latitude}&longitude=${place.longitude}`),
-        apiRequest(`/api/v1/destinations/places?latitude=${place.latitude}&longitude=${place.longitude}`)
-      ]);
-      setWeather(w.data); setPlaces(p.data?.places || []);
-    } catch (e) { setError(e.message || 'Could not load destination details.'); }
-    finally { setDetailLoading(false); }
+    const key = `${place.geonameId}:${Number(place.latitude).toFixed(4)}:${Number(place.longitude).toFixed(4)}`;
+    setSelected(place);
+    setError('');
+    setWeatherError('');
+    setPlacesError('');
+    if (detailRequestRef.current.key === key && detailRequestRef.current.promise) {
+      setDetailLoading(true);
+      await detailRequestRef.current.promise;
+      return;
+    }
+    setWeather(null);
+    setPlaces([]);
+    setDetailLoading(true);
+    const request = Promise.allSettled([
+      apiRequest(`/api/v1/destinations/weather?latitude=${place.latitude}&longitude=${place.longitude}`),
+      apiRequest(`/api/v1/destinations/places?latitude=${place.latitude}&longitude=${place.longitude}`)
+    ]).then(([weatherResult, placesResult]) => {
+      if (weatherResult.status === 'fulfilled') setWeather(weatherResult.value.data);
+      else setWeatherError(weatherResult.reason?.message || 'Weather is temporarily unavailable.');
+      if (placesResult.status === 'fulfilled') setPlaces(placesResult.value.data?.places || []);
+      else setPlacesError(placesResult.reason?.message || 'Nearby places are temporarily unavailable.');
+    }).finally(() => setDetailLoading(false));
+    detailRequestRef.current = { key, promise: request };
+    await request;
   }
 
   async function toggleSaved(place) {
@@ -79,18 +97,17 @@ export default function DiscoverDestinations({ onPlan }) {
     {results.length > 0 && <div className="destination-results"><div className="section-heading"><div><h3>Search results</h3><p className="muted">Choose a location to view its weather and nearby places.</p></div></div><div className="destination-result-grid">{results.map(place => <button type="button" key={place.geonameId} className={selected?.geonameId === place.geonameId ? 'destination-result is-selected' : 'destination-result'} onClick={() => choose(place)}><strong>{place.name}</strong><span>{[place.admin1, place.country].filter(Boolean).join(', ')}</span></button>)}</div></div>}
     {selected && <div className="destination-detail">
       <div className="destination-detail-heading"><div><p className="eyebrow">DESTINATION OVERVIEW</p><h2>{selected.name}</h2><p className="muted">{[selected.admin1, selected.country].filter(Boolean).join(', ')}</p></div><div className="destination-detail-actions"><button type="button" className="secondary-btn" onClick={() => toggleSaved(savedPlace(selected))}>{isSaved(selected) ? '♥ Saved' : '♡ Save destination'}</button><button type="button" className="primary-btn" onClick={() => onPlan(selected.name)}>Plan a trip</button></div></div>
-      {detailLoading ? <p className="muted" role="status">Loading weather and nearby places…</p> : <>
+      {detailLoading && <p className="muted" role="status">Loading destination details…</p>}
         <div className="destination-insights">
-          <section className="destination-insight-card"><h3>Current weather</h3>{weather?.current ? <><p className="destination-temperature">{Math.round(weather.current.temperature_2m)}°C</p><strong>{condition(weather.current.weather_code)}</strong><p className="muted">Feels like {Math.round(weather.current.apparent_temperature)}°C · Humidity {weather.current.relative_humidity_2m}%</p><small>Weather data by Open-Meteo</small></> : <p className="muted">Current conditions unavailable.</p>}</section>
-          <section className="destination-insight-card"><h3>7-day forecast</h3>{weather?.daily?.length ? <ul className="destination-forecast">{weather.daily.map(day => <li key={day.date}><span>{new Date(day.date+'T00:00:00').toLocaleDateString('en-IN',{weekday:'short',day:'numeric'})}</span><strong>{condition(day.code)}</strong><span>{Math.round(day.low)}° / {Math.round(day.high)}°</span></li>)}</ul> : <p className="muted">Forecast unavailable.</p>}</section>
+          <section className="destination-insight-card"><h3>Current weather</h3>{weather?.current ? <><p className="destination-temperature">{Math.round(weather.current.temperature_2m)}°C</p><strong>{condition(weather.current.weather_code)}</strong><p className="muted">Feels like {Math.round(weather.current.apparent_temperature)}°C · Humidity {weather.current.relative_humidity_2m}%</p><small>Weather data by Open-Meteo</small></> : <p className="muted">{weatherError || 'Current conditions unavailable.'}</p>}</section>
+          <section className="destination-insight-card"><h3>7-day forecast</h3>{weather?.daily?.length ? <ul className="destination-forecast">{weather.daily.map(day => <li key={day.date}><span>{new Date(day.date+'T00:00:00').toLocaleDateString('en-IN',{weekday:'short',day:'numeric'})}</span><strong>{condition(day.code)}</strong><span>{Math.round(day.low)}° / {Math.round(day.high)}°</span></li>)}</ul> : <p className="muted">{weatherError || 'Forecast unavailable.'}</p>}</section>
         </div>
         <section className="destination-map-panel"><div className="section-heading"><div><h3>Explore the map</h3><p className="muted">Map data © OpenStreetMap contributors.</p></div></div><iframe title={`Map of ${selected.name}`} src={mapUrl(selected)} loading="lazy" referrerPolicy="no-referrer" /></section>
         <section className="destination-places-panel"><div className="section-heading"><div><h3>Nearby places</h3><p className="muted">Attractions and local points of interest from OpenStreetMap.</p></div></div>
           {categories.length > 1 && <div className="destination-filters"><label htmlFor="place-category">Filter places</label><select id="place-category" value={category} onChange={event => setCategory(event.target.value)}>{categories.map(item => <option key={item} value={item}>{item === 'all' ? 'All categories' : item.replaceAll('_',' ')}</option>)}</select></div>}
-          {visiblePlaces.length ? <div className="destination-place-grid">{visiblePlaces.map(place => <article className="destination-place-card" key={place.id}><strong>{place.name}</strong><span>{String(place.type).replaceAll('_',' ')}</span><small>{place.latitude.toFixed(4)}, {place.longitude.toFixed(4)}</small></article>)}</div> : <p className="muted">No named places were found in the nearby map data.</p>}
+          {visiblePlaces.length ? <div className="destination-place-grid">{visiblePlaces.map(place => <article className="destination-place-card" key={place.id}><strong>{place.name}</strong><span>{String(place.type).replaceAll('_',' ')}</span><small>{place.latitude.toFixed(4)}, {place.longitude.toFixed(4)}</small></article>)}</div> : <p className="muted">{placesError || 'No named places were found in the nearby map data.'}</p>}
           <small>Places data © OpenStreetMap contributors. Availability and opening hours are not verified.</small>
         </section>
-      </>}
     </div>}
     <section className="saved-destinations-panel"><div className="section-heading"><div><h2>Saved destinations</h2><p className="muted">Your personal shortlist for future trips.</p></div></div>{savedLoading ? <p className="muted">Loading saved destinations…</p> : saved.length ? <div className="saved-destination-grid">{saved.map(place => <article className="saved-destination-card" key={place.id}><button type="button" className="saved-destination-open" onClick={() => { setQuery(place.name); setResults([place]); choose(place); }}>{place.name}<small>{[place.admin1, place.country].filter(Boolean).join(', ')}</small></button><button type="button" className="text-btn" onClick={() => toggleSaved(place)}>Remove</button></article>)}</div> : <p className="muted">No saved destinations yet. Search for a place and save it to your list.</p>}</section>
   </section>;
