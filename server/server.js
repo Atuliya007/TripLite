@@ -16,6 +16,7 @@ const User = require("./models/user");
 const PackingItem = require("./models/packing-item");
 const Expense = require("./models/expense");
 const Invitation = require("./models/invitation");
+const SavedDestination = require("./models/saved-destination");
 const uploadDirectory = path.join(__dirname, "..", "uploads");
 const profileUpload = multer({
   storage: multer.memoryStorage(),
@@ -816,6 +817,125 @@ app.delete("/api/expenses/:id", authRequired, csrfRequired, async (req, res) => 
   }
 });
 
+
+function validCoordinates(latitude, longitude) {
+  return Number.isFinite(latitude) && Number.isFinite(longitude) &&
+    latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180;
+}
+
+app.get("/api/destinations/search", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (query.length < 2 || query.length > 100 || /[\\u0000-\\u001f]/.test(query)) {
+      return res.status(400).json({ success: false, message: "Search must be between 2 and 100 characters." });
+    }
+    const geo = await cachedJson(
+      `destination-search:${query.toLowerCase()}`,
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=10&language=en&format=json`,
+      24 * 60 * 60 * 1000
+    );
+    const results = (geo.results || []).map(place => ({
+      geonameId: Number(place.id), name: place.name, admin1: place.admin1 || "",
+      country: place.country || "", countryCode: place.country_code || "",
+      latitude: Number(place.latitude), longitude: Number(place.longitude),
+    })).filter(place => Number.isInteger(place.geonameId) && place.name && validCoordinates(place.latitude, place.longitude));
+    res.json({ success: true, data: results, attribution: "Geocoding data by Open-Meteo" });
+  } catch (error) {
+    console.error("Destination search failed:", error.message);
+    res.status(503).json({ success: false, message: "Destination search is temporarily unavailable. Please try again." });
+  }
+});
+
+app.get("/api/destinations/weather", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const latitude = Number(req.query.latitude);
+    const longitude = Number(req.query.longitude);
+    if (!validCoordinates(latitude, longitude)) return res.status(400).json({ success: false, message: "Provide valid destination coordinates." });
+    const data = await cachedJson(
+      `destination-weather:${latitude.toFixed(3)}:${longitude.toFixed(3)}`,
+      `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=7`,
+      30 * 60 * 1000
+    );
+    const daily = data.daily || {};
+    res.json({ success: true, data: {
+      current: data.current || null,
+      daily: (daily.time || []).map((date, index) => ({
+        date, code: daily.weather_code?.[index], high: daily.temperature_2m_max?.[index],
+        low: daily.temperature_2m_min?.[index], rainProbability: daily.precipitation_probability_max?.[index],
+      })),
+      attribution: "Weather data by Open-Meteo",
+    }});
+  } catch (error) {
+    console.error("Destination weather lookup failed:", error.message);
+    res.status(503).json({ success: false, message: "Weather is temporarily unavailable. Please try again." });
+  }
+});
+
+app.get("/api/destinations/places", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const latitude = Number(req.query.latitude);
+    const longitude = Number(req.query.longitude);
+    if (!validCoordinates(latitude, longitude)) return res.status(400).json({ success: false, message: "Provide valid destination coordinates." });
+    const query = `[out:json][timeout:8];(node["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});way["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});node["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});way["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});node["natural"~"beach|waterfall"](around:12000,${latitude},${longitude});way["natural"~"beach|waterfall"](around:12000,${latitude},${longitude});node["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude});way["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude});node["leisure"~"park|garden"](around:12000,${latitude},${longitude});way["leisure"~"park|garden"](around:12000,${latitude},${longitude}););out center tags 60;`;
+    const data = await cachedJson(
+      `destination-places:${latitude.toFixed(2)}:${longitude.toFixed(2)}`,
+      `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`,
+      6 * 60 * 60 * 1000
+    );
+    const places = (data.elements || []).map(item => ({
+      id: String(item.id), name: item.tags?.name || item.tags?.["name:en"] || "",
+      type: item.tags?.tourism || item.tags?.historic || item.tags?.natural || item.tags?.amenity || item.tags?.leisure || "place",
+      latitude: item.lat ?? item.center?.lat, longitude: item.lon ?? item.center?.lon,
+    })).filter(item => item.name && validCoordinates(item.latitude, item.longitude)).slice(0, 60);
+    res.json({ success: true, data: { places, source: "OpenStreetMap contributors" } });
+  } catch (error) {
+    console.error("Destination places lookup failed:", error.message);
+    res.status(503).json({ success: false, message: "Nearby places are temporarily unavailable. Please try again." });
+  }
+});
+
+app.get("/api/destinations/saved", authRequired, async (req, res) => {
+  try {
+    const items = await SavedDestination.find({ user: req.authUserId }).sort({ createdAt: -1 }).limit(100);
+    res.json({ success: true, data: items.map(item => ({ ...item.toObject(), id: String(item._id), geonameId: item.geonameId })) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load saved destinations." });
+  }
+});
+
+app.post("/api/destinations/saved", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const geonameId = Number(body.geonameId);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const latitude = Number(body.latitude);
+    const longitude = Number(body.longitude);
+    if (!Number.isSafeInteger(geonameId) || geonameId <= 0 || !name || name.length > 100 || !validCoordinates(latitude, longitude)) {
+      return res.status(400).json({ success: false, message: "Provide a valid destination to save." });
+    }
+    const saved = await SavedDestination.findOneAndUpdate(
+      { user: req.authUserId, geonameId },
+      { $set: { name, admin1: typeof body.admin1 === "string" ? body.admin1.trim().slice(0,100) : "", country: typeof body.country === "string" ? body.country.trim().slice(0,100) : "", countryCode: typeof body.countryCode === "string" ? body.countryCode.trim().slice(0,2) : "", latitude, longitude } },
+      { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+    );
+    res.status(201).json({ success: true, data: { ...saved.toObject(), id: String(saved._id) } });
+  } catch (error) {
+    console.error("Saving destination failed:", error.message);
+    res.status(500).json({ success: false, message: "Could not save this destination." });
+  }
+});
+
+app.delete("/api/destinations/saved/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const item = await SavedDestination.findOneAndDelete({ _id: req.params.id, user: req.authUserId });
+    if (!item) return res.status(404).json({ success: false, message: "Saved destination not found." });
+    res.json({ success: true });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid saved destination." });
+    res.status(500).json({ success: false, message: "Could not remove this saved destination." });
+  }
+});
+
 // GET: Fetch all trips
 app.get("/api/trips", authRequired, async (req, res) => {
   try {
@@ -1211,7 +1331,7 @@ app.use((error, req, res, next) => {
 
 async function startServer() {
   await mongoConnectionPromise;
-  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init(), Invitation.init()]);
+  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init(), Invitation.init(), SavedDestination.init()]);
   await new Promise((resolve, reject) => {
     const server = app.listen(PORT, () => {
       console.log("MongoDB connected successfully!");
