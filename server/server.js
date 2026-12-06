@@ -40,15 +40,76 @@ if (Number.isInteger(proxyHops) && proxyHops > 0) {
 const PORT = process.env.PORT || 3000;
 const weatherCache = new Map();
 
+const RETRYABLE_STATUS_CODES = new Set([502, 503, 504]);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function fetchWithRetry(url, options = {}, { timeoutMs = 12000, attempts = 3, retryStatuses = RETRYABLE_STATUS_CODES } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { "User-Agent": "TripLite travel planner", ...(options.headers || {}) },
+      });
+      if (response.ok) return response;
+      const error = new Error(`Provider returned HTTP ${response.status}`);
+      error.status = response.status;
+      if (!retryStatuses.has(response.status) || attempt === attempts - 1) throw error;
+      lastError = error;
+    } catch (error) {
+      lastError = error;
+      const retryableNetworkError = error.name === "AbortError" || error.name === "TimeoutError" ||
+        error.name === "TypeError" || error.code === "ECONNRESET" || error.code === "ETIMEDOUT";
+      const retryableStatus = retryStatuses.has(error.status);
+      if ((!retryableNetworkError && !retryableStatus) || attempt === attempts - 1) throw error;
+    }
+    await sleep(350 * (2 ** attempt));
+  }
+  throw lastError || new Error("Provider request failed.");
+}
+
 async function cachedJson(key, url, ttlMs = 30 * 60 * 1000) {
   const cached = weatherCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const response = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { "User-Agent": "TripLite travel planner" } });
-  if (!response.ok) throw new Error(`Weather provider returned ${response.status}`);
+  const response = await fetchWithRetry(url, {}, { timeoutMs: 12000, attempts: 3 });
   const value = await response.json();
   if (weatherCache.size > 300) weatherCache.clear();
   weatherCache.set(key, { value, expiresAt: Date.now() + ttlMs });
   return value;
+}
+
+const OVERPASS_ENDPOINTS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.nchc.org.tw/api/interpreter",
+];
+
+async function fetchNearbyPlaces(query) {
+  let lastError;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const response = await fetchWithRetry(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: new URLSearchParams({ data: query }).toString(),
+      }, { timeoutMs: 25000, attempts: 2 });
+      const data = await response.json();
+      if (data.remark) {
+        const error = new Error(`Overpass query was rejected: ${String(data.remark).slice(0, 180)}`);
+        error.retryableOverpass = /timeout|timed out|busy|rate limit|runtime error/i.test(data.remark);
+        throw error;
+      }
+      return data;
+    } catch (error) {
+      lastError = error;
+      if (error.status && !RETRYABLE_STATUS_CODES.has(error.status) && !error.retryableOverpass &&
+          !(error.name === "AbortError" || error.name === "TimeoutError" || error.name === "TypeError")) {
+        throw error;
+      }
+    }
+  }
+  throw lastError || new Error("Nearby places providers are temporarily unavailable.");
 }
 
 const MONGODB_URI =
@@ -876,18 +937,26 @@ app.get("/api/destinations/places", authRequired, travelDataRateLimit, async (re
     const latitude = Number(req.query.latitude);
     const longitude = Number(req.query.longitude);
     if (!validCoordinates(latitude, longitude)) return res.status(400).json({ success: false, message: "Provide valid destination coordinates." });
-    const query = `[out:json][timeout:8];(node["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});way["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:12000,${latitude},${longitude});node["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});way["historic"~"monument|castle|ruins|archaeological_site"](around:12000,${latitude},${longitude});node["natural"~"beach|waterfall"](around:12000,${latitude},${longitude});way["natural"~"beach|waterfall"](around:12000,${latitude},${longitude});node["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude});way["amenity"~"restaurant|cafe"](around:12000,${latitude},${longitude});node["leisure"~"park|garden"](around:12000,${latitude},${longitude});way["leisure"~"park|garden"](around:12000,${latitude},${longitude}););out center tags 60;`;
-    const data = await cachedJson(
-      `destination-places:${latitude.toFixed(2)}:${longitude.toFixed(2)}`,
-      `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`,
-      6 * 60 * 60 * 1000
-    );
+    const radiusMeters = 8000;
+    const query = `[out:json][timeout:20];(nwr["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:${radiusMeters},${latitude},${longitude});nwr["historic"~"monument|castle|ruins|archaeological_site"](around:${radiusMeters},${latitude},${longitude});nwr["natural"~"beach|waterfall"](around:${radiusMeters},${latitude},${longitude});nwr["amenity"~"restaurant|cafe"](around:${radiusMeters},${latitude},${longitude});nwr["leisure"~"park|garden"](around:${radiusMeters},${latitude},${longitude}););out center tags 40;`;
+    const cacheKey = `destination-places:${latitude.toFixed(2)}:${longitude.toFixed(2)}`;
+    const cached = weatherCache.get(cacheKey);
+    let data;
+    if (cached && cached.expiresAt > Date.now()) {
+      data = cached.value;
+    } else {
+      data = await fetchNearbyPlaces(query);
+      if (weatherCache.size > 300) weatherCache.clear();
+      weatherCache.set(cacheKey, { value: data, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
+    }
     const places = (data.elements || []).map(item => ({
-      id: String(item.id), name: item.tags?.name || item.tags?.["name:en"] || "",
+      id: String(item.id),
+      name: item.tags?.name || item.tags?.["name:en"] || "",
       type: item.tags?.tourism || item.tags?.historic || item.tags?.natural || item.tags?.amenity || item.tags?.leisure || "place",
-      latitude: item.lat ?? item.center?.lat, longitude: item.lon ?? item.center?.lon,
-    })).filter(item => item.name && validCoordinates(item.latitude, item.longitude)).slice(0, 60);
-    res.json({ success: true, data: { places, source: "OpenStreetMap contributors" } });
+      latitude: item.lat ?? item.center?.lat,
+      longitude: item.lon ?? item.center?.lon,
+    })).filter(item => item.name && validCoordinates(item.latitude, item.longitude)).slice(0, 40);
+    res.json({ success: true, data: { places, source: "OpenStreetMap contributors" }, attribution: "© OpenStreetMap contributors" });
   } catch (error) {
     console.error("Destination places lookup failed:", error.message);
     res.status(503).json({ success: false, message: "Nearby places are temporarily unavailable. Please try again." });
