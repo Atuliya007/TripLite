@@ -40,8 +40,9 @@ if (Number.isInteger(proxyHops) && proxyHops > 0) {
 const PORT = process.env.PORT || 3000;
 const weatherCache = new Map();
 
-const RETRYABLE_STATUS_CODES = new Set([502, 503, 504]);
+const RETRYABLE_STATUS_CODES = new Set([502, 503, 504, 429]);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const TRIPLITE_USER_AGENT = "TripLite/1.0 (+https://github.com/Atuliya007/TripLite)";
 
 async function fetchWithRetry(url, options = {}, { timeoutMs = 12000, attempts = 3, retryStatuses = RETRYABLE_STATUS_CODES } = {}) {
   let lastError;
@@ -50,11 +51,17 @@ async function fetchWithRetry(url, options = {}, { timeoutMs = 12000, attempts =
       const response = await fetch(url, {
         ...options,
         signal: AbortSignal.timeout(timeoutMs),
-        headers: { "User-Agent": "TripLite travel planner", ...(options.headers || {}) },
+        headers: {
+          "User-Agent": TRIPLITE_USER_AGENT,
+          "Accept": "application/json",
+          ...(options.headers || {}),
+        },
       });
       if (response.ok) return response;
       const error = new Error(`Provider returned HTTP ${response.status}`);
       error.status = response.status;
+      const retryAfter = Number(response.headers.get("retry-after"));
+      error.retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : null;
       if (!retryStatuses.has(response.status) || attempt === attempts - 1) throw error;
       lastError = error;
     } catch (error) {
@@ -64,7 +71,8 @@ async function fetchWithRetry(url, options = {}, { timeoutMs = 12000, attempts =
       const retryableStatus = retryStatuses.has(error.status);
       if ((!retryableNetworkError && !retryableStatus) || attempt === attempts - 1) throw error;
     }
-    await sleep(350 * (2 ** attempt));
+    const waitMs = lastError?.retryAfterMs || (lastError?.status === 429 ? 30000 : 1000 * (2 ** attempt));
+    await sleep(waitMs);
   }
   throw lastError || new Error("Provider request failed.");
 }
@@ -79,37 +87,19 @@ async function cachedJson(key, url, ttlMs = 30 * 60 * 1000) {
   return value;
 }
 
-const OVERPASS_ENDPOINTS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter",
-  "https://overpass.nchc.org.tw/api/interpreter",
-];
+const OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter";
 
 async function fetchNearbyPlaces(query) {
-  let lastError;
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const response = await fetchWithRetry(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-        body: new URLSearchParams({ data: query }).toString(),
-      }, { timeoutMs: 25000, attempts: 2 });
-      const data = await response.json();
-      if (data.remark) {
-        const error = new Error(`Overpass query was rejected: ${String(data.remark).slice(0, 180)}`);
-        error.retryableOverpass = /timeout|timed out|busy|rate limit|runtime error/i.test(data.remark);
-        throw error;
-      }
-      return data;
-    } catch (error) {
-      lastError = error;
-      if (error.status && !RETRYABLE_STATUS_CODES.has(error.status) && !error.retryableOverpass &&
-          !(error.name === "AbortError" || error.name === "TimeoutError" || error.name === "TypeError")) {
-        throw error;
-      }
-    }
+  const response = await fetchWithRetry(OVERPASS_ENDPOINT, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: new URLSearchParams({ data: query }).toString(),
+  }, { timeoutMs: 30000, attempts: 3 });
+  const data = await response.json();
+  if (data.remark) {
+    throw new Error(`Overpass query was rejected: ${String(data.remark).slice(0, 180)}`);
   }
-  throw lastError || new Error("Nearby places providers are temporarily unavailable.");
+  return data;
 }
 
 const MONGODB_URI =
