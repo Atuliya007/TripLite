@@ -1657,3 +1657,60 @@ footer {
 @media (max-width: 760px) { .trip-insights-grid { grid-template-columns: 1fr; } .itinerary-panel .section-heading { align-items: flex-start; flex-direction: column; } }
 @media (max-width: 600px) { .travel-quote { right: 10px; bottom: 10px; width: min(260px, calc(100vw - 20px)); } .quote-reopen { right: 12px; bottom: 12px; } .profile-dialog { padding: 22px 18px; } .calendar-weather-trip li { flex-direction: column; gap: 2px; } }
 @media (prefers-reduced-motion: reduce) { .travel-quote p { animation: none; } }
+
+
+/* ========================================
+   LIVE DESTINATION DISCOVERY
+======================================== */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.destination-discovery { max-width: 1180px; }
+.destination-search-form { display: flex; gap: 12px; margin: 22px 0 28px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.destination-search-form input { flex: 1; min-width: 0; padding: 13px 15px; border: 1px solid var(--border); border-radius: 10px; background: #fff; color: var(--text); }
+.destination-results, .saved-destinations-panel, .destination-places-panel, .destination-map-panel { margin: 26px 0; }
+.destination-result-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.destination-result { display: grid; gap: 4px; padding: 15px 17px; text-align: left; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); transition: border-color .2s, transform .2s; }
+.destination-result:hover, .destination-result.is-selected { border-color: var(--accent); transform: translateY(-1px); }
+.destination-result strong { font: 700 14px Manrope, sans-serif; }
+.destination-result span, .destination-place-card span, .destination-place-card small, .saved-destination-open small { color: var(--muted); font-size: 12px; }
+.destination-detail { margin-top: 28px; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--border); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow); }
+.destination-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+.destination-detail-heading h2 { color: var(--primary-dark); font-size: clamp(23px, 3vw, 30px); }
+.destination-detail-actions { display: flex; flex-wrap: wrap; gap: 9px; }
+.destination-detail-actions .secondary-btn { padding: 11px 14px; border: 1px solid var(--border); border-radius: 10px; background: transparent; color: var(--primary); font-weight: 700; }
+.destination-insights { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 15px; }
+.destination-insight-card { min-width: 0; padding: 19px; border: 1px solid var(--border); border-radius: 14px; background: #faf9f4; }
+.destination-insight-card h3, .destination-map-panel h3, .destination-places-panel h3 { margin-bottom: 12px; font-size: 16px; color: var(--primary-dark); }
+.destination-temperature { margin: 7px 0 0; color: var(--primary); font: 800 42px/1.2 Manrope, sans-serif; }
+.destination-insight-card > small, .destination-places-panel > small { display: block; margin-top: 12px; color: var(--muted); font-size: 11px; }
+.destination-forecast { display: grid; gap: 9px; list-style: none; }
+.destination-forecast li { display: grid; grid-template-columns: 65px 1fr auto; gap: 8px; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.destination-forecast li:last-child { border-bottom: 0; padding-bottom: 0; }
+.destination-forecast strong { font-size: 12px; }
+.destination-map-panel { margin-top: 20px; }
+.destination-map-panel iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: 13px; background: #e8e8df; }
+.destination-filters { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; color: var(--muted); font-size: 12px; }
+.destination-filters select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); text-transform: capitalize; }
+.destination-place-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.destination-place-card { display: grid; gap: 5px; min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: #fffefa; }
+.destination-place-card strong { overflow-wrap: anywhere; font-size: 13px; }
+.destination-place-card span { text-transform: capitalize; }
+.destination-place-card small { font-size: 10px; }
+.saved-destinations-panel { padding-top: 24px; border-top: 1px solid var(--border); }
+.saved-destination-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.saved-destination-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
+.saved-destination-open { display: grid; gap: 3px; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--primary); text-align: left; font-weight: 700; }
+.saved-destination-open small { font-weight: 400; }
+@media (max-width: 760px) {
+  .destination-search-form, .destination-detail-heading { align-items: stretch; flex-direction: column; }
+  .destination-search-form .primary-btn { width: 100%; }
+  .destination-insights { grid-template-columns: 1fr; }
+  .destination-place-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .destination-result-grid, .saved-destination-grid, .destination-place-grid { grid-template-columns: 1fr; }
+  .destination-detail { padding: 16px; }
+  .destination-detail-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .destination-detail-actions button { padding: 10px 8px !important; font-size: 12px; }
+  .destination-map-panel iframe { height: 260px; }
+  .destination-forecast li { grid-template-columns: 52px 1fr auto; font-size: 11px; }
+}

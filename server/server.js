@@ -16,6 +16,7 @@ const User = require("./models/user");
 const PackingItem = require("./models/packing-item");
 const Expense = require("./models/expense");
 const Invitation = require("./models/invitation");
+const SavedDestination = require("./models/saved-destination");
 const uploadDirectory = path.join(__dirname, "..", "uploads");
 const profileUpload = multer({
   storage: multer.memoryStorage(),
@@ -39,11 +40,47 @@ if (Number.isInteger(proxyHops) && proxyHops > 0) {
 const PORT = process.env.PORT || 3000;
 const weatherCache = new Map();
 
+const RETRYABLE_STATUS_CODES = new Set([502, 503, 504, 429]);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const TRIPLITE_USER_AGENT = "TripLite/1.0 (+https://github.com/Atuliya007/TripLite)";
+
+async function fetchWithRetry(url, options = {}, { timeoutMs = 12000, attempts = 3, retryStatuses = RETRYABLE_STATUS_CODES } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          "User-Agent": TRIPLITE_USER_AGENT,
+          "Accept": "application/json",
+          ...(options.headers || {}),
+        },
+      });
+      if (response.ok) return response;
+      const error = new Error(`Provider returned HTTP ${response.status}`);
+      error.status = response.status;
+      const retryAfter = Number(response.headers.get("retry-after"));
+      error.retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : null;
+      if (!retryStatuses.has(response.status) || attempt === attempts - 1) throw error;
+      lastError = error;
+    } catch (error) {
+      lastError = error;
+      const retryableNetworkError = error.name === "AbortError" || error.name === "TimeoutError" ||
+        error.name === "TypeError" || error.code === "ECONNRESET" || error.code === "ETIMEDOUT";
+      const retryableStatus = retryStatuses.has(error.status);
+      if ((!retryableNetworkError && !retryableStatus) || attempt === attempts - 1) throw error;
+    }
+    const waitMs = lastError?.retryAfterMs || (lastError?.status === 429 ? 30000 : 1000 * (2 ** attempt));
+    await sleep(waitMs);
+  }
+  throw lastError || new Error("Provider request failed.");
+}
+
 async function cachedJson(key, url, ttlMs = 30 * 60 * 1000) {
   const cached = weatherCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const response = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { "User-Agent": "TripLite travel planner" } });
-  if (!response.ok) throw new Error(`Weather provider returned ${response.status}`);
+  const response = await fetchWithRetry(url, {}, { timeoutMs: 12000, attempts: 3 });
   const value = await response.json();
   if (weatherCache.size > 300) weatherCache.clear();
   weatherCache.set(key, { value, expiresAt: Date.now() + ttlMs });
@@ -816,6 +853,104 @@ app.delete("/api/expenses/:id", authRequired, csrfRequired, async (req, res) => 
   }
 });
 
+
+function validCoordinates(latitude, longitude) {
+  return Number.isFinite(latitude) && Number.isFinite(longitude) &&
+    latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180;
+}
+
+app.get("/api/destinations/search", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (query.length < 2 || query.length > 100 || /[\\u0000-\\u001f]/.test(query)) {
+      return res.status(400).json({ success: false, message: "Search must be between 2 and 100 characters." });
+    }
+    const geo = await cachedJson(
+      `destination-search:${query.toLowerCase()}`,
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=10&language=en&format=json`,
+      24 * 60 * 60 * 1000
+    );
+    const results = (geo.results || []).map(place => ({
+      geonameId: Number(place.id), name: place.name, admin1: place.admin1 || "",
+      country: place.country || "", countryCode: place.country_code || "",
+      latitude: Number(place.latitude), longitude: Number(place.longitude),
+    })).filter(place => Number.isInteger(place.geonameId) && place.name && validCoordinates(place.latitude, place.longitude));
+    res.json({ success: true, data: results, attribution: "Geocoding data by Open-Meteo" });
+  } catch (error) {
+    console.error("Destination search failed:", error.message);
+    res.status(503).json({ success: false, message: "Destination search is temporarily unavailable. Please try again." });
+  }
+});
+
+app.get("/api/destinations/weather", authRequired, travelDataRateLimit, async (req, res) => {
+  try {
+    const latitude = Number(req.query.latitude);
+    const longitude = Number(req.query.longitude);
+    if (!validCoordinates(latitude, longitude)) return res.status(400).json({ success: false, message: "Provide valid destination coordinates." });
+    const data = await cachedJson(
+      `destination-weather:${latitude.toFixed(3)}:${longitude.toFixed(3)}`,
+      `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=7`,
+      30 * 60 * 1000
+    );
+    const daily = data.daily || {};
+    res.json({ success: true, data: {
+      current: data.current || null,
+      daily: (daily.time || []).map((date, index) => ({
+        date, code: daily.weather_code?.[index], high: daily.temperature_2m_max?.[index],
+        low: daily.temperature_2m_min?.[index], rainProbability: daily.precipitation_probability_max?.[index],
+      })),
+      attribution: "Weather data by Open-Meteo",
+    }});
+  } catch (error) {
+    console.error("Destination weather lookup failed:", error.message);
+    res.status(503).json({ success: false, message: "Weather is temporarily unavailable. Please try again." });
+  }
+});
+
+
+
+app.get("/api/destinations/saved", authRequired, async (req, res) => {
+  try {
+    const items = await SavedDestination.find({ user: req.authUserId }).sort({ createdAt: -1 }).limit(100);
+    res.json({ success: true, data: items.map(item => ({ ...item.toObject(), id: String(item._id), geonameId: item.geonameId })) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Could not load saved destinations." });
+  }
+});
+
+app.post("/api/destinations/saved", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const geonameId = Number(body.geonameId);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const latitude = Number(body.latitude);
+    const longitude = Number(body.longitude);
+    if (!Number.isSafeInteger(geonameId) || geonameId <= 0 || !name || name.length > 100 || !validCoordinates(latitude, longitude)) {
+      return res.status(400).json({ success: false, message: "Provide a valid destination to save." });
+    }
+    const saved = await SavedDestination.findOneAndUpdate(
+      { user: req.authUserId, geonameId },
+      { $set: { name, admin1: typeof body.admin1 === "string" ? body.admin1.trim().slice(0,100) : "", country: typeof body.country === "string" ? body.country.trim().slice(0,100) : "", countryCode: typeof body.countryCode === "string" ? body.countryCode.trim().slice(0,2) : "", latitude, longitude } },
+      { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+    );
+    res.status(201).json({ success: true, data: { ...saved.toObject(), id: String(saved._id) } });
+  } catch (error) {
+    console.error("Saving destination failed:", error.message);
+    res.status(500).json({ success: false, message: "Could not save this destination." });
+  }
+});
+
+app.delete("/api/destinations/saved/:id", authRequired, csrfRequired, async (req, res) => {
+  try {
+    const item = await SavedDestination.findOneAndDelete({ _id: req.params.id, user: req.authUserId });
+    if (!item) return res.status(404).json({ success: false, message: "Saved destination not found." });
+    res.json({ success: true });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(400).json({ success: false, message: "Invalid saved destination." });
+    res.status(500).json({ success: false, message: "Could not remove this saved destination." });
+  }
+});
+
 // GET: Fetch all trips
 app.get("/api/trips", authRequired, async (req, res) => {
   try {
@@ -1211,7 +1346,7 @@ app.use((error, req, res, next) => {
 
 async function startServer() {
   await mongoConnectionPromise;
-  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init(), Invitation.init()]);
+  await Promise.all([User.init(), Trip.init(), PackingItem.init(), Expense.init(), Invitation.init(), SavedDestination.init()]);
   await new Promise((resolve, reject) => {
     const server = app.listen(PORT, () => {
       console.log("MongoDB connected successfully!");

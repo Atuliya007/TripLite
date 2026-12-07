@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { apiRequest, refreshCsrf, setCsrfToken } from './services/api.js';
 import Discover from './pages/Discover.jsx';
+import DiscoverDestinations from './pages/DiscoverDestinations.jsx';
 import Invitations from './pages/Invitations.jsx';
 import Calendar from './pages/Calendar.jsx';
 import { isFinalItemCompletion } from './pages/checklistModel.mjs';
@@ -10,7 +11,7 @@ import { calculateTripBudget, shouldShowBudgetAlert } from './pages/budgetModel.
 const NAV = [
   ['/dashboard', '▦', 'Dashboard'], ['/trips', '▣', 'My Trips'],
   ['/calendar', '▦', 'Calendar'], ['/checklist', '✓', 'Packing Checklist'], ['/expenses', '₹', 'Expenses'],
-  ['/discover', '⌕', 'Discover People'], ['/invitations', '↗', 'Invitations'],
+  ['/discover', '⌕', 'Discover People'], ['/discover-destinations', '✦', 'Destinations'], ['/invitations', '↗', 'Invitations'],
 ];
 const currency = value => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(Number(value) || 0);
 const dateLabel = value => value ? new Date(`${String(value).slice(0, 10)}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Date not set';
@@ -271,6 +272,7 @@ function App() {
         <Route path="/checklist" element={<Checklist trips={trips.filter(trip => trip.isOwner)} packingTrip={packingTrip} setPackingTrip={changePackingTrip} packing={packing} setPacking={setPacking} onAdd={addPackingItem} onUpdate={updatePackingItem} onDelete={deletePackingItem} hasLegacy={legacyAvailable} importLegacy={importLegacy} />} />
         <Route path="/expenses" element={<Expenses trips={trips.filter(trip => trip.isOwner)} expenses={expenses} userId={user.id} loadState={expenseLoadState} reloadExpenses={reloadExpenses} onSave={saveExpenseItem} onDelete={deleteExpenseItem} filter={filter} setFilter={setFilter} />} />
         <Route path="/discover" element={<Discover onCountChange={refreshInvitationCount} />} />
+        <Route path="/discover-destinations" element={<DiscoverDestinations onPlan={destination => setTripModal({ destination })} />} />
         <Route path="/invitations" element={<Invitations onCountChange={refreshInvitationCount} />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes><footer>Made for curious travellers · TripLite</footer>
