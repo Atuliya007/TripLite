@@ -927,8 +927,8 @@ app.get("/api/destinations/places", authRequired, travelDataRateLimit, async (re
     const latitude = Number(req.query.latitude);
     const longitude = Number(req.query.longitude);
     if (!validCoordinates(latitude, longitude)) return res.status(400).json({ success: false, message: "Provide valid destination coordinates." });
-    const radiusMeters = 8000;
-    const query = `[out:json][timeout:20];(nwr["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:${radiusMeters},${latitude},${longitude});nwr["historic"~"monument|castle|ruins|archaeological_site"](around:${radiusMeters},${latitude},${longitude});nwr["natural"~"beach|waterfall"](around:${radiusMeters},${latitude},${longitude});nwr["amenity"~"restaurant|cafe"](around:${radiusMeters},${latitude},${longitude});nwr["leisure"~"park|garden"](around:${radiusMeters},${latitude},${longitude}););out center tags 40;`;
+    const radiusMeters = 3000;
+    const query = `[out:json][timeout:20];(nwr["tourism"~"attraction|museum|viewpoint|zoo|aquarium"](around:${radiusMeters},${latitude},${longitude});nwr["historic"~"monument|castle|ruins|archaeological_site"](around:${radiusMeters},${latitude},${longitude});nwr["natural"~"beach|waterfall"](around:${radiusMeters},${latitude},${longitude});nwr["amenity"~"restaurant|cafe"](around:${radiusMeters},${latitude},${longitude});nwr["leisure"~"park|garden"](around:${radiusMeters},${latitude},${longitude}););out center tags 25;`;
     const cacheKey = `destination-places:${latitude.toFixed(2)}:${longitude.toFixed(2)}`;
     const cached = weatherCache.get(cacheKey);
     let data;
