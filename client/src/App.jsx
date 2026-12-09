@@ -272,7 +272,7 @@ function App() {
         <Route path="/checklist" element={<Checklist trips={trips.filter(trip => trip.isOwner)} packingTrip={packingTrip} setPackingTrip={changePackingTrip} packing={packing} setPacking={setPacking} onAdd={addPackingItem} onUpdate={updatePackingItem} onDelete={deletePackingItem} hasLegacy={legacyAvailable} importLegacy={importLegacy} />} />
         <Route path="/expenses" element={<Expenses trips={trips.filter(trip => trip.isOwner)} expenses={expenses} userId={user.id} loadState={expenseLoadState} reloadExpenses={reloadExpenses} onSave={saveExpenseItem} onDelete={deleteExpenseItem} filter={filter} setFilter={setFilter} />} />
         <Route path="/discover" element={<Discover onCountChange={refreshInvitationCount} />} />
-        <Route path="/discover-destinations" element={<DiscoverDestinations onPlan={destination => setTripModal({ destination })} />} />
+        <Route path="/discover-destinations" element={<DiscoverDestinations initialDestination={new URLSearchParams(location.search).get('destination') || ''} onPlan={destination => setTripModal({ destination })} />} />
         <Route path="/invitations" element={<Invitations onCountChange={refreshInvitationCount} />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes><footer>Made for curious travellers · TripLite</footer>
