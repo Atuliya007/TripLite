@@ -4,7 +4,7 @@ import { apiRequest } from '../services/api.js';
 const condition = code => code === 0 ? 'Clear' : [1,2,3].includes(code) ? 'Partly cloudy' : [45,48].includes(code) ? 'Fog' : [51,53,55,56,57].includes(code) ? 'Drizzle' : [61,63,65,66,67,80,81,82].includes(code) ? 'Rain' : [71,73,75,77,85,86].includes(code) ? 'Snow' : [95,96,99].includes(code) ? 'Thunderstorm' : 'Forecast';
 const mapUrl = place => `https://www.openstreetmap.org/export/embed.html?bbox=${place.longitude - 0.18}%2C${place.latitude - 0.12}%2C${place.longitude + 0.18}%2C${place.latitude + 0.12}&layer=mapnik&marker=${place.latitude}%2C${place.longitude}`;
 
-export default function DiscoverDestinations({ onPlan }) {
+export default function DiscoverDestinations({ onPlan, initialDestination = '' }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [selected, setSelected] = useState(null);
@@ -57,6 +57,25 @@ export default function DiscoverDestinations({ onPlan }) {
     detailRequestRef.current = { key, promise: request };
     await request;
   }
+
+  const initialDestinationRef = useRef('');
+  useEffect(() => {
+    const term = String(initialDestination || '').trim();
+    if (term.length < 2 || initialDestinationRef.current === term) return;
+    initialDestinationRef.current = term;
+    setQuery(term);
+    setLoading(true);
+    setError('');
+    apiRequest(`/api/v1/destinations/search?q=${encodeURIComponent(term)}`)
+      .then(response => {
+        const places = response.data || [];
+        setResults(places);
+        if (places.length) choose(places[0]);
+        else setError('No matching destination was found. Try searching for it manually.');
+      })
+      .catch(error => setError(error.message || 'Destination search is temporarily unavailable.'))
+      .finally(() => setLoading(false));
+  }, [initialDestination]);
 
   async function toggleSaved(place) {
     const existing = saved.find(item => item.geonameId === place.geonameId);
